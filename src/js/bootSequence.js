@@ -1,118 +1,152 @@
-import { startLogStream, stopLogStream, addLine } from './terminalLogger.js';
+/**
+ * PRTS-Vis v1.4.0 Silky GPU-Composited Zoom-Split Boot Sequence (2.3s)
+ * Zero layout thrash: pure CSS compositor transform/opacity transitions,
+ * no per-frame width mutations, cold-start settle delay before frame 1.
+ * @module js/bootSequence
+ */
+
 import { STATES, transition, is } from './stateMachine.js';
-import { register, unregister } from './mainLoop.js';
 
-var dom = {};
-var progress = 0;
-var loadStartTime = 0;
-var loadingActive = false;
-var warnedAt99 = false;
+let stageEl = null;
+let phaseTextEl = null;
+let pctEl = null;
+let pctTimer = null;
+const timers = [];
 
-function getTargetProgress(elapsed) {
-  if (elapsed < 1.0) return 0.35 * (elapsed / 1.0);
-  if (elapsed < 3.0) return 0.35 + 0.35 * ((elapsed - 1.0) / 2.0);
-  if (elapsed < 5.0) return 0.70 + 0.29 * ((elapsed - 3.0) / 2.0);
-  if (elapsed < 5.8) return 0.99;
-  return Math.min(1.0, 0.99 + 0.01 * ((elapsed - 5.8) / 0.4));
-}
-
-function updateStatusTag(p) {
-  if (p < 0.3) dom.statusTag.textContent = 'NEURAL CONNECT // STANDBY';
-  else if (p < 0.6) dom.statusTag.textContent = 'DECRYPTING TACTICAL DATA...';
-  else if (p < 0.9) dom.statusTag.textContent = 'CALIBRATING ORIGINIUM MATRIX...';
-  else if (p < 0.99) dom.statusTag.textContent = 'FINAL SYNCHRONIZATION...';
-  else dom.statusTag.textContent = 'ALL SYSTEMS NOMINAL // AWAITING INPUT';
-}
-
-function loadFrame(timestamp) {
-  if (!loadingActive) return;
-
-  var elapsed = (timestamp - loadStartTime) / 1000;
-  var target = getTargetProgress(elapsed);
-
-  var noise = Math.sin(elapsed * 23.7) * 0.003;
-  var display = target + noise;
-
-  if (elapsed > 0.5 && elapsed < 5.5) {
-    var freeze = Math.sin(elapsed * 11.3) * 0.5 + 0.5;
-    if (freeze > 0.85) display = progress;
+function clearAll() {
+  while (timers.length > 0) {
+    clearTimeout(timers.pop());
   }
-
-  if (display < progress) display = progress;
-  if (display > target) display = target;
-  if (display > 1.0) display = 1.0;
-
-  progress = display;
-
-  dom.progressPct.textContent = (progress * 100).toFixed(2) + '%';
-
-  var halfPct = progress * 50;
-  dom.barLeft.style.width = halfPct + '%';
-  dom.barRight.style.width = halfPct + '%';
-
-  if (progress > 0.85) {
-    dom.gapGlow.classList.add('visible');
-    dom.gapGlow.style.opacity = (progress - 0.85) / 0.15;
-  } else {
-    dom.gapGlow.classList.remove('visible');
-  }
-
-  updateStatusTag(progress);
-
-  if (progress >= 0.99 && progress < 1.0 && !warnedAt99) {
-    warnedAt99 = true;
-    addLine('[WRN] 源石能量波动，正在重新校准...', 'warn');
-  }
-
-  if (progress >= 1.0) {
-    onLoadingComplete();
-    return;
+  if (pctTimer !== null) {
+    clearInterval(pctTimer);
+    pctTimer = null;
   }
 }
 
-function onLoadingComplete() {
-  loadingActive = false;
-  stopLogStream();
-  unregister(loadFrame);
-
-  dom.statusTag.textContent = 'ALL SYSTEMS NOMINAL // AWAITING INPUT';
-  addLine('[SYS] 所有模块已加载。等待操作员指令。', 'ok');
-
-  transition(STATES.READY);
+function schedule(fn, delayMs) {
+  const id = setTimeout(fn, delayMs);
+  timers.push(id);
+  return id;
 }
 
-export function initBootSequence(refs) {
-  dom = refs;
+function removeStage() {
+  if (stageEl && stageEl.parentNode) {
+    stageEl.remove();
+  }
 }
 
+function startPctCounter(durationMs) {
+  const startAt = performance.now();
+  let lastVal = -1;
+  pctTimer = setInterval(() => {
+    const raw = Math.min(1, Math.max(0, (performance.now() - startAt) / durationMs));
+    const eased = 1 - Math.pow(1 - raw, 3);
+    const pct = Math.round(eased * 100);
+    if (pct !== lastVal && pctEl) {
+      lastVal = pct;
+      pctEl.textContent = `${String(pct).padStart(3, '0')}%`;
+    }
+    if (raw >= 1) {
+      clearInterval(pctTimer);
+      pctTimer = null;
+    }
+  }, 45);
+}
+
+/**
+ * Initialize DOM references for the boot stage.
+ * @param {{ bootStage?: HTMLElement | null }} refs
+ */
+export function initBootSequence(refs = {}) {
+  stageEl = refs.bootStage || document.getElementById('boot-stage');
+  phaseTextEl = document.getElementById('bootPhaseText');
+  pctEl = document.getElementById('bootPct');
+}
+
+/**
+ * Start the 2.3s GPU-composited Zoom-Split boot reveal (auto-enters HUD).
+ */
 export function startBootSequence() {
   if (!is(STATES.BOOTING)) return;
+  if (!stageEl) {
+    skipBootSequence();
+    return;
+  }
 
-  var bootMsg = 'PRTS-Vis // BOOT SEQUENCE... OK';
-  var charIdx = 0;
+  clearAll();
 
-  var typeInterval = setInterval(function () {
-    if (charIdx < bootMsg.length) {
-      dom.bootText.textContent = bootMsg.slice(0, charIdx + 1);
-      charIdx++;
-    } else {
-      clearInterval(typeInterval);
-      setTimeout(function () {
-        dom.bootCursor.classList.add('fade-out');
-        dom.mainContent.classList.add('visible');
-        setTimeout(function () {
-          if (dom.bootCursor.parentNode) dom.bootCursor.remove();
-        }, 500);
-        transition(STATES.LOADING);
-        startLoading();
-      }, 400);
-    }
+  const reducedMotion = typeof window !== 'undefined'
+    && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  if (reducedMotion) {
+    stageEl.classList.add('phase-frame', 'phase-trace', 'phase-ignite', 'phase-brand', 'phase-lock');
+    if (pctEl) pctEl.textContent = '100%';
+    schedule(() => {
+      if (is(STATES.BOOTING)) transition(STATES.LOADING);
+      if (is(STATES.LOADING)) transition(STATES.READY);
+      if (is(STATES.READY)) transition(STATES.TRANSITIONING);
+      stageEl?.classList.add('fade-exit');
+      if (is(STATES.TRANSITIONING)) transition(STATES.SYSTEM_ONLINE);
+    }, 120);
+    schedule(removeStage, 300);
+    return;
+  }
+
+  // Wait 140ms cold-start settle so initial Chromium font/GPU warmup finishes before frame 1
+  schedule(() => {
+    stageEl?.classList.add('phase-frame');
   }, 60);
+
+  // T+160ms: Rings lock + white door leaves glide in + pure-CSS scaleX progress starts
+  schedule(() => {
+    stageEl?.classList.add('phase-trace');
+    if (phaseTextEl) phaseTextEl.textContent = '01  INIT SANDBOX KERNEL';
+    startPctCounter(1120);
+    if (is(STATES.BOOTING)) transition(STATES.LOADING);
+  }, 160);
+
+  // T+520ms: Center optical cyan seam & vertical door seam ignite
+  schedule(() => {
+    stageEl?.classList.add('phase-ignite');
+    if (phaseTextEl) phaseTextEl.textContent = '02  VERIFYING 19 AUDIT TOOLS';
+  }, 520);
+
+  // T+760ms: Commanding PRTS-Vis wordmark + hairline divider reveal
+  schedule(() => {
+    stageEl?.classList.add('phase-brand');
+  }, 760);
+
+  // T+1320ms: 100% anticipation lock
+  schedule(() => {
+    stageEl?.classList.add('phase-lock');
+    if (pctEl) pctEl.textContent = '100%';
+    if (phaseTextEl) phaseTextEl.textContent = '03  SYSTEMS NOMINAL // OPENING';
+    if (is(STATES.LOADING)) transition(STATES.READY);
+  }, 1320);
+
+  // T+1560ms: Twin white slabs simultaneously zoom & split outward + stepped dark doors open
+  schedule(() => {
+    if (is(STATES.READY)) transition(STATES.TRANSITIONING);
+    stageEl?.classList.add('phase-open');
+  }, 1560);
+
+  // T+2260ms: Doors completely clear -> remove boot stage & kick off deferred HUD IPC/particles
+  schedule(() => {
+    removeStage();
+    if (is(STATES.TRANSITIONING)) transition(STATES.SYSTEM_ONLINE);
+  }, 2260);
 }
 
-function startLoading() {
-  loadStartTime = performance.now();
-  loadingActive = true;
-  startLogStream();
-  register(loadFrame);
+/**
+ * Immediately cancel timers, remove boot DOM, and advance FSM to SYSTEM_ONLINE.
+ */
+export function skipBootSequence() {
+  clearAll();
+  removeStage();
+
+  if (is(STATES.IDLE)) transition(STATES.BOOTING);
+  if (is(STATES.BOOTING)) transition(STATES.LOADING);
+  if (is(STATES.LOADING)) transition(STATES.READY);
+  if (is(STATES.READY)) transition(STATES.TRANSITIONING);
+  if (is(STATES.TRANSITIONING)) transition(STATES.SYSTEM_ONLINE);
 }

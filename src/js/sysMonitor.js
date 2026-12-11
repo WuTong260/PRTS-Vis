@@ -1,141 +1,237 @@
-var _require = typeof require !== 'undefined' ? require : globalThis.require;
+/**
+ * System Hardware Monitor - Static/Dynamic split + HiDPI Dual-Channel Oscilloscope (CPU & RAM)
+ * Zero idle rAF loop & demand-driven telemetry: completely halts IPC polling when collapsed or unfocused.
+ * @module js/sysMonitor
+ */
 
-var cpuEl, ramEl, gpuEl, tempEl, fanEl, canvas, ctx, historyEl;
-var cpuHistory = [];
-var MAX_HISTORY = 50;
-var pollTimer;
+let cpuEl, ramEl, gpuEl, tempEl, canvas, ctx, historyEl, peakEl;
+const cpuHistory = [];
+const ramHistory = [];
+const MAX_HISTORY = 50;
+let pollTimer = null;
+let monitorVisible = false;
+let windowActive = true;
+let specsLoaded = false;
 
-function appendSysLog(text) {
+export function appendSysLog(text, level = 'info') {
   if (!historyEl) return;
-  var p = document.createElement('p');
-  p.textContent = text;
+  const p = document.createElement('p');
+  p.textContent = `[${new Date().toTimeString().slice(0, 8)}] ${text}`;
+  if (level === 'warn') p.className = 'evt-warn';
+  if (level === 'err') p.className = 'evt-err';
   historyEl.appendChild(p);
+  while (historyEl.children.length > 60) {
+    historyEl.firstChild.remove();
+  }
   historyEl.scrollTop = historyEl.scrollHeight;
 }
 
-function formatBytes(bytes) {
-  return (bytes / (1024 * 1024 * 1024)).toFixed(1) + 'GB';
+function formatGigabytes(bytes, decimals = 1) {
+  return (bytes / (1024 * 1024 * 1024)).toFixed(decimals);
 }
 
-function drawRadar() {
-  if (cpuHistory.length < 2) return;
+function syncCanvasDpr() {
+  if (!canvas) return { w: 0, h: 0 };
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return { w: 0, h: 0 };
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(100, Math.round(rect.width));
+  const h = Math.max(80, Math.round(rect.height));
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { w, h };
+}
 
-  var w = canvas.width;
-  var h = canvas.height;
-
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
-  ctx.fillRect(0, 0, w, h);
-
-  var stepX = w / (MAX_HISTORY - 1);
-  var startX = w - (cpuHistory.length - 1) * stepX;
+function drawSeries(values, w, h, strokeColor, fillTopColor) {
+  if (values.length < 2) return;
+  const stepX = w / (MAX_HISTORY - 1);
+  const startX = w - (values.length - 1) * stepX;
 
   ctx.beginPath();
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = '#00ffcc';
-  ctx.shadowColor = '#00ffcc';
-  ctx.shadowBlur = 6;
+  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = strokeColor;
 
-  for (var i = 0; i < cpuHistory.length; i++) {
-    var x = startX + i * stepX;
-    var y = h - (cpuHistory[i] / 100) * h * 0.85 - h * 0.08;
+  let lastX = startX;
+  let lastY = h;
+  for (let i = 0; i < values.length; i++) {
+    const x = startX + i * stepX;
+    const y = h - (values[i] / 100) * (h - 24) - 8;
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
+    lastX = x;
+    lastY = y;
   }
   ctx.stroke();
 
-  var lastX = startX + (cpuHistory.length - 1) * stepX;
-  var lastY = h - (cpuHistory[cpuHistory.length - 1] / 100) * h * 0.85 - h * 0.08;
   ctx.lineTo(lastX, h);
   ctx.lineTo(startX, h);
   ctx.closePath();
-  ctx.shadowBlur = 0;
 
-  var grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(0, 255, 204, 0.12)');
-  grad.addColorStop(1, 'rgba(0, 255, 204, 0)');
+  const grad = ctx.createLinearGradient(0, 14, 0, h);
+  grad.addColorStop(0, fillTopColor);
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(lastX, lastY, 2.5, 0, Math.PI * 2);
+  ctx.fillStyle = strokeColor;
   ctx.fill();
 }
 
-var needsRedraw = false;
+function drawOscilloscope() {
+  if (!monitorVisible || !canvas || !ctx) return;
+  const { w, h } = syncCanvasDpr();
+  if (w === 0 || h === 0) return;
 
-function scheduleRadarRedraw() {
-  needsRedraw = true;
-}
+  ctx.clearRect(0, 0, w, h);
 
-function runRadarLoop() {
-  if (needsRedraw) {
-    needsRedraw = false;
-    drawRadar();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 4]);
+  for (const pct of [25, 50, 75]) {
+    const gy = Math.round(h - (pct / 100) * (h - 24) - 8) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(w, gy);
+    ctx.stroke();
   }
-  requestAnimationFrame(runRadarLoop);
+  ctx.setLineDash([]);
+
+  const isAmber = document.documentElement.getAttribute('data-theme') === 'babel-amber';
+  drawSeries(ramHistory, w, h, isAmber ? 'rgba(223, 127, 62, 0.72)' : 'rgba(217, 155, 56, 0.72)', 'rgba(217, 155, 56, 0.10)');
+  drawSeries(cpuHistory, w, h, isAmber ? '#D99B38' : '#22C8DC', isAmber ? 'rgba(217, 155, 56, 0.14)' : 'rgba(34, 200, 220, 0.13)');
+
+  if (peakEl && cpuHistory.length > 0) {
+    const peak = Math.max(...cpuHistory);
+    peakEl.textContent = `PEAK ${peak}%`;
+  }
 }
 
-function pollStats(ipcRenderer) {
-  ipcRenderer.invoke('get-sys-stats').then(function (stats) {
-    cpuEl.textContent = '[CPU: ' + stats.cpu + '%]';
-    ramEl.textContent = '[RAM: ' + formatBytes(stats.usedMem) + ' / ' + formatBytes(stats.totalMem) + ']';
-    if (gpuEl) gpuEl.textContent = '[GPU: ' + (stats.gpu?.utilization || 0) + '% ' + (stats.gpu?.name?.substring(0, 15) || 'N/A') + ']';
-    if (tempEl) tempEl.textContent = '[TEMP: ' + (stats.temperature || 0) + '°C]';
-        cpuHistory.push(stats.cpu);
-    if (cpuHistory.length > MAX_HISTORY) cpuHistory.shift();
-    scheduleRadarRedraw();
-  }).catch(function () {
-    cpuEl.textContent = '[CPU: ERR]';
-  });
+function shouldPoll() {
+  return monitorVisible && windowActive && !document.hidden;
 }
 
-export function initSysMonitor() {
-  var ipcRenderer;
+function syncPollingTimer() {
+  if (shouldPoll()) {
+    if (!specsLoaded) loadStaticSpecs();
+    if (!pollTimer) {
+      pollDynamicStats();
+      pollTimer = setInterval(pollDynamicStats, 2500);
+    }
+  } else if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function loadStaticSpecs() {
+  if (specsLoaded || !window.prtsAPI?.getStaticSpecs) return;
+  specsLoaded = true;
+  const specsEl = document.getElementById('sys-specs-matrix');
   try {
-    ipcRenderer = _require('electron').ipcRenderer;
-  } catch (e) {
-    return;
+    const specs = await window.prtsAPI.getStaticSpecs();
+    appendSysLog(`HOST ${specs.hostname} (${specs.platform} ${specs.arch})`);
+    appendSysLog('系统硬件遥测已就绪。');
+
+    if (specsEl) {
+      const cpuName = specs.cpuModel || 'Unknown';
+      const gpuName = specs.gpuName || 'N/A';
+      const rows = [
+        { label: '[CPU]', val: `${cpuName} (${specs.cores}C)` },
+        { label: '[OS]', val: `${specs.platform} ${specs.release}` },
+        { label: '[IP]', val: specs.ipAddress },
+        { label: '[GPU]', val: gpuName },
+        { label: '[ENG]', val: `Node ${specs.nodeVer} / E${specs.electronVer}` },
+      ];
+      specsEl.innerHTML = '';
+      for (const r of rows) {
+        const div = document.createElement('div');
+        div.className = 'spec-row';
+        const l = document.createElement('span');
+        l.className = 'spec-label';
+        l.textContent = r.label;
+        const v = document.createElement('span');
+        v.className = 'spec-val';
+        v.textContent = r.val;
+        v.title = r.val;
+        div.appendChild(l);
+        div.appendChild(v);
+        specsEl.appendChild(div);
+      }
+    }
+  } catch {
+    specsLoaded = false;
   }
+}
+
+async function pollDynamicStats() {
+  if (!shouldPoll() || !window.prtsAPI?.getDynamicStats) return;
+  try {
+    const stats = await window.prtsAPI.getDynamicStats();
+    const usedG = formatGigabytes(stats.usedMem, 1);
+    const totalG = Math.round(stats.totalMem / (1024 * 1024 * 1024));
+    const tempVal = Math.round(Number(stats.temperature) || 0);
+
+    if (cpuEl) cpuEl.textContent = `CPU ${stats.cpu}%`;
+    if (ramEl) {
+      ramEl.textContent = `RAM ${usedG}/${totalG}G`;
+      ramEl.title = `已用 ${usedG} GB / 总计 ${formatGigabytes(stats.totalMem, 1)} GB (${stats.ramPercent}%)`;
+    }
+    if (gpuEl) gpuEl.textContent = `GPU ${Math.round(stats.gpu?.utilization || 0)}%`;
+    if (tempEl) tempEl.textContent = `TEMP ${tempVal > 0 ? `${tempVal}°C` : '--'}`;
+
+    cpuHistory.push(Math.max(0, Math.min(100, stats.cpu || 0)));
+    ramHistory.push(Math.max(0, Math.min(100, stats.ramPercent || 0)));
+    if (cpuHistory.length > MAX_HISTORY) cpuHistory.shift();
+    if (ramHistory.length > MAX_HISTORY) ramHistory.shift();
+
+    drawOscilloscope();
+  } catch {
+    if (cpuEl) cpuEl.textContent = 'CPU ERR';
+  }
+}
+
+export function setMonitorVisible(visible) {
+  monitorVisible = Boolean(visible);
+  syncPollingTimer();
+  if (monitorVisible) {
+    setTimeout(drawOscilloscope, 220);
+  }
+}
+
+export function setMonitorWindowActive(active) {
+  windowActive = Boolean(active);
+  syncPollingTimer();
+}
+
+export function initSysMonitor({ initiallyVisible = false } = {}) {
+  if (typeof window === 'undefined' || !window.prtsAPI?.getStaticSpecs) return;
 
   cpuEl = document.querySelector('.sys-metric.cpu');
   ramEl = document.querySelector('.sys-metric.ram');
   gpuEl = document.querySelector('.sys-metric.gpu');
   tempEl = document.querySelector('.sys-metric.temp');
-  fanEl = document.querySelector('.sys-metric.fan');
   canvas = document.getElementById('sys-visualizer');
-  ctx = canvas.getContext('2d');
+  ctx = canvas?.getContext('2d');
   historyEl = document.getElementById('sys-history');
+  peakEl = document.getElementById('visualizer-peak');
 
-  var panel = document.getElementById('sys-monitor-panel');
-  if (panel) panel.classList.remove('hidden');
+  const panel = document.getElementById('sys-monitor-panel');
+  if (panel) {
+    panel.classList.remove('hidden');
+    panel.classList.toggle('collapsed', !initiallyVisible);
+  }
 
-  var specsEl = document.getElementById('sys-specs-matrix');
+  monitorVisible = Boolean(initiallyVisible);
 
-  ipcRenderer.invoke('get-sys-stats').then(function (stats) {
-    appendSysLog('[SYS] Platform: ' + stats.platform + ' | Host: ' + stats.hostname + ' | Uptime: ' + Math.round(stats.uptime) + 's');
-    appendSysLog('[SYS] Hardware monitor engaged.');
+  window.addEventListener('resize', drawOscilloscope);
+  document.addEventListener('visibilitychange', syncPollingTimer);
+  window.addEventListener('blur', () => setMonitorWindowActive(false));
+  window.addEventListener('focus', () => setMonitorWindowActive(true));
 
-    if (specsEl) {
-      var cpuName = stats.cpuModel;
-      if (cpuName.length > 40) cpuName = cpuName.slice(0, 38) + '..';
-      var specs = [
-        { label: '[CPU]',       val: cpuName + ' (' + stats.cores + '核)' },
-        { label: '[系统架构]',   val: stats.arch },
-        { label: '[系统内核]',   val: stats.platform + ' ' + stats.release },
-        { label: '[NET_IP]',    val: stats.ipAddress },
-        { label: '[GPU]',       val: (stats.gpu?.name || 'N/A').substring(0, 25) },
-        { label: '[驱动引擎]',   val: 'Node v' + stats.nodeVer },
-        { label: '[终端外壳]',   val: 'Electron v' + stats.electronVer },
-      ];
-      var html = '';
-      for (var i = 0; i < specs.length; i++) {
-        html += '<div class="spec-row"><span class="spec-label">' + specs[i].label + '</span><span class="spec-val">' + specs[i].val + '</span></div>';
-      }
-      specsEl.innerHTML = html;
-    }
-  });
-
-  pollStats(ipcRenderer);
-  pollTimer = setInterval(function () {
-    pollStats(ipcRenderer);
-  }, 2000);
-  scheduleRadarRedraw();
-  runRadarLoop();
+  syncPollingTimer();
 }

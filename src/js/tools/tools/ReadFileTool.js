@@ -4,9 +4,8 @@
  */
 
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { validatePathSecurity, expandPath } from '../utils/pathSecurity.js';
+import { validatePathSecurityAsync, expandPath } from '../utils/pathSecurity.js';
 import fs from 'node:fs/promises';
-import path from 'node:path';
 
 export const ReadFileTool = {
   name: 'read_file',
@@ -31,10 +30,16 @@ export const ReadFileTool = {
 
   async call(args, options = {}) {
     const cwd = options.context?.cwd || process.cwd();
-    const filePath = expandPath(args.path, cwd);
+    const workspaceRoot = options.context?.workspaceRoot || cwd;
 
-    const securityCheck = validatePathSecurity(filePath);
+    const securityCheck = await validatePathSecurityAsync(args.path, {
+      baseDir: cwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+    });
     if (!securityCheck.valid) throw new Error(securityCheck.error);
+
+    const filePath = securityCheck.resolvedPath || expandPath(args.path, cwd);
 
     let stats;
     try {
@@ -45,16 +50,19 @@ export const ReadFileTool = {
     }
 
     if (stats.isDirectory()) throw new Error(`Path is a directory: ${args.path}`);
+    if (stats.size > 2 * 1024 * 1024) {
+      throw new Error(`File too large (${(stats.size / 1024 / 1024).toFixed(2)} MB > 2 MB limit)`);
+    }
 
     const content = await fs.readFile(filePath, 'utf-8');
     const lines = content.split('\n');
     const startLine = Math.max(0, (args.offset || 1) - 1);
-    const endLine = args.limit ? startLine + args.limit : lines.length;
+    const endLine = args.limit ? Math.min(lines.length, startLine + args.limit) : lines.length;
 
     return {
       path: filePath,
-      content: lines.slice(startLine, endLine).join('\n'),
-      lines: { total: lines.length, start: startLine + 1, end: endLine, count: endLine - startLine },
+      content: lines.slice(startLine, endLine).join('\n').slice(0, 100000),
+      lines: { total: lines.length, start: startLine + 1, end: endLine, count: Math.max(0, endLine - startLine) },
       size: stats.size,
       truncated: content.length > 100000,
     };

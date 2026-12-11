@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="seam-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#171C24"/>
+      <stop offset="100%" stop-color="#0D1015"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="216" fill="url(#seam-bg)"/>
+  <rect x="52" y="52" width="920" height="920" rx="212" fill="none" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="6"/>
+  <path d="M356 264H484V760H264V356Z" fill="#EAEFF3"/>
+  <path d="M540 264H760V668L668 760H540Z" fill="#EAEFF3"/>
+  <rect x="498" y="424" width="28" height="176" rx="4" fill="#22C8DC"/>
+</svg>

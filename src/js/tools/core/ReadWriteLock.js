@@ -82,6 +82,19 @@ export class ReadWriteLock {
     }
   }
 
+  /**
+   * Whether the lock is completely idle (safe to garbage-collect).
+   */
+  get isIdle() {
+    return (
+      this._readers === 0 &&
+      this._writers === 0 &&
+      this._pendingWriters === 0 &&
+      this._readQueue.length === 0 &&
+      this._writeQueue.length === 0
+    );
+  }
+
   get stats() {
     return {
       readers: this._readers,
@@ -94,7 +107,7 @@ export class ReadWriteLock {
 }
 
 /**
- * Global lock manager for tool resources
+ * Global lock manager for tool resources (with automatic idle lock cleanup)
  */
 class LockManager {
   constructor() {
@@ -112,6 +125,12 @@ class LockManager {
     return this._locks.get(resourceId);
   }
 
+  _cleanupIfIdle(resourceId, lock) {
+    if (lock.isIdle && this._locks.get(resourceId) === lock) {
+      this._locks.delete(resourceId);
+    }
+  }
+
   /**
    * Execute function with read lock
    * @param {string} resourceId
@@ -125,6 +144,7 @@ class LockManager {
       return await fn();
     } finally {
       acquired.release();
+      this._cleanupIfIdle(resourceId, lock);
     }
   }
 
@@ -141,7 +161,12 @@ class LockManager {
       return await fn();
     } finally {
       acquired.release();
+      this._cleanupIfIdle(resourceId, lock);
     }
+  }
+
+  get size() {
+    return this._locks.size;
   }
 
   clear() {

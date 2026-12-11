@@ -43,7 +43,7 @@ export async function executeTool(name, args, context = {}) {
  * @param {Object} args - { config_text }
  * @param {Object} context - { cwd }
  */
-function analyze_config_leak(args, context) {
+function analyze_config_leak(args, _context) {
   var text = (args && args.config_text) || '';
   var findings = [];
 
@@ -73,7 +73,7 @@ function analyze_config_leak(args, context) {
  * @param {Object} args - { software_name, version }
  * @param {Object} context - { cwd }
  */
-function query_local_cve(args, context) {
+function query_local_cve(args, _context) {
   var softwareName = (args && args.software_name) || '';
   var version = (args && args.version) || 'unknown';
   console.log('[AGENT.KERNEL] CVE lookup:', softwareName, version);
@@ -101,7 +101,7 @@ function query_local_cve(args, context) {
  * @param {Object} args - { software_name }
  * @param {Object} context - { cwd }
  */
-async function fetch_online_cve(args, context) {
+async function fetch_online_cve(args, _context) {
   var softwareName = (args && args.software_name) || '';
   console.log('[AGENT.KERNEL] Online CVE fetch:', softwareName);
 

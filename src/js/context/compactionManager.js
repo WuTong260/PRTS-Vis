@@ -5,9 +5,7 @@
 
 import {
   estimateMessagesTokens,
-  estimateMessageTokens,
   checkCompactionThreshold,
-  detectModelPrefix,
   MODEL_BUFFERS,
 } from './tokenCounter.js';
 
@@ -212,7 +210,7 @@ export class CompactionManager {
    * @param {string} modelPrefix
    * @returns {Promise<Object[]>}
    */
-  async generateRollingSummary(messages, llmClient, modelPrefix) {
+  async generateRollingSummary(messages, llmClient, _modelPrefix) {
     const previousSnapshot = this.globalSnapshot;
 
     // 整合上下文：旧快照 + 新消息
@@ -305,7 +303,7 @@ export class CompactionManager {
    * @param {Object[]} messages
    * @returns {number} emergency buffer tokens to use
    */
-  handleContextOverflow(messages) {
+  handleContextOverflow(_messages) {
     this.consecutiveErrors++;
     const factor = 1 + (this.consecutiveErrors - 1) * 0.1;
 

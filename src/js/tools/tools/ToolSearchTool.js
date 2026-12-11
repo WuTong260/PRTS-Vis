@@ -31,7 +31,7 @@ export const ToolSearchTool = {
   isConcurrencySafe: () => true,
   isDestructive: () => false,
 
-  async call(args, options = {}) {
+  async call(args, _options = {}) {
     const { query, max_results = 5 } = args;
 
     if (!query || query.trim().length === 0) {

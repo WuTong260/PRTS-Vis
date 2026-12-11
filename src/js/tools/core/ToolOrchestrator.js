@@ -52,10 +52,11 @@ export class ToolOrchestrator {
     for (const call of calls) {
       const tool = toolRegistry.get(call.name);
 
-      if (!tool) {
-        console.warn(`[TOOL.ORCHESTRATOR] Unknown tool: ${call.name}`);
-        continue;
-      }
+    if (!tool) {
+      console.warn(`[TOOL.ORCHESTRATOR] Unknown tool: ${call.name}`);
+      batches.push({ concurrent: false, calls: [call] });
+      continue;
+    }
 
       // Check access mode
       const accessMode = tool.accessMode || TOOL_ACCESS_MODE.READ;
@@ -101,12 +102,29 @@ export class ToolOrchestrator {
   }
 
   /**
-   * Execute read-only tools in parallel
+   * Execute read-only tools in parallel with bounded concurrency (maxConcurrency)
    */
   async *executeConcurrently(calls, context) {
-    const promises = calls.map(call => this.executeSingleWithLock(call, context));
-    for (const promise of promises) {
-      yield await promise;
+    const limit = Math.max(1, this.maxConcurrency);
+    const results = new Array(calls.length);
+    let nextIdx = 0;
+
+    const worker = async () => {
+      while (nextIdx < calls.length) {
+        const current = nextIdx++;
+        results[current] = await this.executeSingleWithLock(calls[current], context);
+      }
+    };
+
+    const workers = [];
+    const workerCount = Math.min(limit, calls.length);
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    for (const res of results) {
+      yield res;
     }
   }
 
@@ -202,7 +220,7 @@ export class ToolOrchestrator {
     ]);
   }
 
-  _checkPermissions(tool, args) {
+  _checkPermissions(tool, _args) {
     const rules = this.permissionContext.rules || {};
     const toolRules = rules[tool.name] || {};
 

@@ -1,146 +1,64 @@
-# PRTS-Vis Tactical Terminal
+# PRTS-Vis Tactical Terminal (v1.4.0)
 
-> An industrial cyberpunk security audit terminal — Electron desktop app powered by an LLM-driven vulnerability analysis engine.
+> A sandboxed industrial cyberpunk security auditing workstation — Electron desktop app + authenticated ANSI CLI powered by a unified multi-step Agent kernel.
+
+[简体中文](./README.md) | **English**
+
+---
 
 ## Overview
 
-PRTS-Vis is a network and computer security agent, inspired by PRTS, the onboard AI from the game *Arknights*. It features an immersive tactical terminal interface that simulates the visual experience of a security audit workstation.
+PRTS-Vis is an AI-assisted cybersecurity auditing terminal inspired by *Arknights* PRTS. Built on **Electron + Vite + Vanilla ES Modules**, it combines a strict defense-in-depth security model with an intuitive onboarding experience for vulnerability intelligence, Software Composition Analysis (SCA), hardcoded credential scanning, and SARIF/Markdown reporting.
 
-Once inside the system, connect to OpenAI / DeepSeek / SiliconFlow or any compatible LLM provider to perform vulnerability lookups, configuration audits, file analysis, and other security tasks.
+---
 
-## Features
+## Key Features
 
-- **LLM Security Audit Kernel** — Function-calling-driven CVE queries, hardcoded credential detection, and online threat intelligence gathering
-- **Local CVE Database** — Built-in offline vulnerability database with exact and fuzzy matching
-- **Drag & Drop File Analysis** — Drag `.txt`, `.md`, `.json`, `.docx` files into the window for instant analysis
-- **System Monitor Panel** — Real-time CPU, RAM, and system metrics display
-- **Multi-Provider Support** — OpenAI, DeepSeek, SiliconFlow, and custom API endpoints; configuration stored in localStorage
-- **Industrial Cyberpunk Visuals** — Canvas particle engine, wireframe sphere parallax, dynamic scanlines/noise/hexgrid overlays, blast door transition
+### Security-by-Design Architecture
+- **Sandboxed Electron Renderer**: Strict `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, `webSecurity: true`, Content Security Policy, and a minimal `contextBridge` (`window.prtsAPI`) preload bridge.
+- **XSS-Safe Markdown**: Rendered via `marked` + `DOMPurify` with raw HTML disabled and external links restricted to `http:` / `https:`.
+- **Mandatory Tool Authorization Gate**: All mutating/command tools flow through `ToolExecutor` with human confirmation (in-HUD tactical approval modal or CLI `[y/a/N]` prompt) and append-only daily JSONL audit logs (`~/.prts-vis/audit-logs/`).
+- **Defense-in-Depth Tool Guards**:
+  - `fs.realpath` symlink-aware Workspace Jail (blocks `.env*`, `.ssh`, `~/.prts-vis`, `*.pem`, `*.key`, and blocks mounting PRTS-Vis's own install directory).
+  - SSRF protection with `dns.lookup({ all: true })` + `ipaddr.js` private CIDR blocking + manual hop-by-hop redirect validation.
+  - Fail-closed read-only command whitelist in `BashTool` with secret-stripped child `env`.
+  - Local secret redaction (`redactor.js`) + OS-level `safeStorage` API key encryption.
 
-## Tech Stack
+### Professional Security Auditing (19 Tools)
+- **SCA Dependency Scanning (`scan_dependencies`)**: Parses `package-lock.json`, `package.json`, `requirements.txt`, `go.mod`, and `Cargo.lock`, querying **OSV.dev** in batches.
+- **Multi-Source Vulnerability Intelligence**: Offline SemVer CVE database + live **OSV.dev & GitHub Advisory** aggregation with 24h local caching.
+- **Secret & Leak Auditing (`analyze_config_leak`)**: Pattern rules + Shannon entropy detection with mandatory local masking.
+- **Audit Report Export (`export_audit_report`)**: One-click export to **Markdown**, standalone **HTML**, and **SARIF 2.1.0**.
 
-| Layer | Technology |
-|-------|------------|
-| Desktop Framework | Electron |
-| Build Tool | Vite |
-| Language | Vanilla JavaScript (ES Modules) |
-| Styling | Pure CSS |
-| Document Parsing | mammoth (.docx) |
-| Packaging | electron-builder |
+### Restrained Industrial UI, Seam Brand Identity & Low-Power Engine (v1.4.0)
+- **Unified Seam Icon & 2.45s Precision Aperture Boot**: Pure flat geometric split-door icon (with 16/24px optical tuning) carried consistently across the app icon, titlebar brand mark, and a refined 2.45s laser-traced aperture & two-tier stepped vault door reveal.
+- **De-Neon Matte Visual System**: 3-tier dark charcoal surfaces (`Rhodes Cyan` / `Babel Amber`), neutral hairline borders, separated sans-serif UI prose & monospace code/telemetry typography, and 1.5px inline SVG icons throughout.
+- **Configurable Multi-Step Agent (`maxSteps`)**: Default increased from 10 to **25 steps** (adjustable `10–60` in Settings) with explicit continuation prompt if a complex audit reaches the step cap.
+- **2-Step Quick Onboarding & Inline Diagnostics**: Real-time readiness checklist for AI model setup (DeepSeek / OpenAI / SiliconFlow / local offline **Ollama** & **LM Studio**) and target project mounting, plus actionable network/HTTP error cards with one-click retry.
+- **Low-Power Background Mode**: Chromium `backgroundThrottling`, automatic pause of particle animation & hardware telemetry on window blur/collapse, 24 FPS HUD throttling, and optional static low-power mode.
 
-## Project Structure
+---
 
-```
-CLOSURE/
-├── app/
-│   └── main.cjs              # Electron main process
-├── src/
-│   ├── css/
-│   │   └── style.css          # All styles
-│   └── js/
-│       ├── main.js            # Entry point — the only file that touches the DOM
-│       ├── mainLoop.js        # Centralized requestAnimationFrame loop
-│       ├── stateMachine.js    # Finite state machine
-│       ├── bootSequence.js    # Boot sequence orchestration
-│       ├── terminalLogger.js  # Terminal log line rendering
-│       ├── particleEngine.js  # Canvas 2D particle system
-│       ├── parallax.js        # Mouse-driven sphere parallax rotation
-│       ├── agentKernel.js     # LLM system prompt & tool definitions
-│       ├── llmService.js      # LLM API streaming (SSE)
-│       ├── tools.js           # Tool execution (CVE lookup, config audit)
-│       ├── cveDatabase.js     # Local CVE database
-│       ├── configManager.js   # Provider configuration management
-│       ├── markedLocal.js     # Markdown parser
-│       ├── sttService.js      # Speech-to-text service
-│       ├── sysMonitor.js      # System monitor & visualization
-│       └── surveillance.js    # Reconnaissance analysis
-├── index.html                 # Single-page entry
-├── package.json
-├── vite.config.js
-└── .gitignore
-```
+## Quick Start
 
-## Download & Install
+### Download Prebuilt Release
+Download the Windows installer (`PRTS-Vis Setup X.X.X.exe`) or portable build (`PRTS-Vis X.X.X.exe`) from [GitHub Releases](https://github.com/WuTong260/PRTS-Vis/releases/latest).
 
-### Latest Release
-
-Go to the [Releases](https://github.com/WuTong260/PRTS-Vis/releases/latest) page on GitHub.
-
-Download the installer that matches your system:
-
-| File | Description | Use Case |
-|------|-------------|----------|
-| `PRTS-Vis-Setup-X.X.X.exe` | NSIS Installer | Standard installation (recommended) |
-| `PRTS-Vis-X.X.X.exe` | Portable | No installation needed, run directly |
-
-> **Note:** The app supports **auto-update**. When a new version is released, the app will prompt you to download and install it automatically. You do not need to manually download from GitHub unless you want a specific version.
-
-### Development Setup
-
-### Prerequisites
-
-- Node.js 18+
-- npm 9+
-
-### Install
+### Development & CLI Commands
 
 ```bash
-npm install
+npm install          # Install dependencies
+npm run dev          # Start Vite dev server + launch Electron
+npm run build        # Production Vite bundle to dist/
+npm test             # Run Vitest unit & security red-team suite
+npm run lint         # Run ESLint static analysis (0 errors, 0 warnings)
+npm run dist         # Build and package Windows installer & portable exe
+
+npm run cli:client   # Start authenticated ANSI CLI client (auto-spawns daemon)
 ```
 
-### Development
+---
 
-Start the Vite dev server and auto-launch Electron (with DevTools):
+## License
 
-```bash
-npm run dev
-```
-
-### Build
-
-```bash
-npm run dist
-```
-
-Output goes to the `release/` directory.
-
-## Usage
-
-1. **Launch the app** — Wait for the boot sequence to finish
-2. **Click LOG IN** — Watch the transition animation
-3. **Configure a Provider** — Click `[SYS.CONFIG]`, choose an LLM provider and enter your API key
-4. **Enter a command** — Type a security analysis request in the terminal input and press Enter
-5. **Drag & drop files** — Drop files into the window for analysis (supports `.txt`, `.md`, `.json`, `.docx`)
-
-### Example Commands
-
-- `Check Redis 5.0.5 for known vulnerabilities`
-- `Scan this config file for hardcoded credentials`
-- `Fetch the latest Log4j threat intelligence`
-
-## State Machine
-
-```
-IDLE → BOOTING → LOADING → READY → TRANSITIONING → SYSTEM_ONLINE
-```
-
-| State | Description |
-|-------|-------------|
-| BOOTING | Boot message typed character by character |
-| LOADING | Progress bar animation + terminal log stream |
-| READY | LOG IN button appears, side panels slide in |
-| TRANSITIONING | Sphere rings burst, blast doors open |
-| SYSTEM_ONLINE | HUD activates, particle background visible |
-
-## Configuration
-
-Provider settings are stored entirely in browser localStorage (key: `prts-config`):
-
-| Field | Description |
-|-------|-------------|
-| provider | Provider name (OpenAI / DeepSeek / SiliconFlow / Custom) |
-| url | API endpoint URL |
-| apiKey | API key |
-| model | Model name |
-
-No configuration data is ever uploaded or written to local files. The API key is only transmitted via the `Authorization` header during LLM requests.
+MIT

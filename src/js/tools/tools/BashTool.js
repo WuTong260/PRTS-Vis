@@ -1,107 +1,178 @@
 /**
- * Bash Tool - Execute shell commands with zombie process handling
+ * Bash Tool - Execute shell commands with strict read-only whitelist, env sanitization,
+ * workspace boundary validation, and cross-platform process-tree termination.
  * @module tools/tools/BashTool
  */
 
 import { spawn } from 'node:child_process';
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { isUncPath, hasSuspiciousWindowsPathPattern } from '../utils/pathSecurity.js';
+import { validatePathSecurityAsync } from '../utils/pathSecurity.js';
 
-const BASH_SEARCH_COMMANDS = new Set(['find', 'grep', 'rg', 'ag', 'ack', 'locate', 'which', 'ls', 'la', 'll']);
-const BASH_SILENT_COMMANDS = new Set(['mv', 'cp', 'rm', 'mkdir', 'rmdir', 'chmod', 'chown', 'touch', 'ln', 'cd']);
-const DANGEROUS_COMMANDS = /^(rm|del|rmdir|shutdown|reboot|init|halt|poweroff|pacman|snap|apt-get|yum|dnf)/i;
+// Shell metacharacters that can chain/subshell/redirect commands — NEVER auto-allowed as read-only
+const SHELL_CHAIN_META = /[|&;`$<>()\r\n]/;
+
+// Strictly read-only, single-command prefixes allowed without interactive confirmation
+const SAFE_READONLY_PATTERNS = [
+  /^pwd$/i,
+  /^whoami$/i,
+  /^hostname$/i,
+  /^uname(\s+-[a-zA-Z]+)*$/i,
+  /^ls(\s+[^;|&`$<>()]*)?$/i,
+  /^dir(\s+[^;|&`$<>()]*)?$/i,
+  /^node\s+(-v|--version)$/i,
+  /^npm\s+(-v|--version)$/i,
+  /^python3?\s+(--version|-V)$/i,
+  /^git\s+(status|branch|rev-parse|describe)(\s+[^;|&`$<>()]*)?$/i,
+  /^git\s+(log|diff|show)(\s+[^;|&`$<>()]*)?$/i,
+];
+
+const HIGH_RISK_KEYWORDS = /\b(rm|del|erase|rmdir|rd|format|mkfs|dd|shutdown|reboot|halt|poweroff|reg\s+delete|chmod|chown|icacls|curl|wget|powershell|pwsh|cmd\s+\/c|invoke-webrequest|iwr|nc|ncat|certutil)\b/i;
+
+const ENV_ALLOWLIST = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'WINDIR',
+  'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM', 'COLORTERM',
+  'NODE_ENV', 'FORCE_COLOR', 'NO_COLOR',
+]);
+
+const SENSITIVE_ENV_KEY = /(key|token|secret|pass|pwd|auth|cookie|credential|private|session)/i;
+
+/**
+ * Determine whether a shell command is strictly read-only and single-stage.
+ * Defaults to false (fail-closed) for anything complex or chained.
+ * @param {string} command
+ * @returns {boolean}
+ */
+export function isSafeReadOnlyCommand(command) {
+  if (!command || typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (!trimmed || SHELL_CHAIN_META.test(trimmed)) return false;
+  return SAFE_READONLY_PATTERNS.some((re) => re.test(trimmed));
+}
+
+/**
+ * Build a sanitized child process environment stripping API keys and secrets.
+ * @param {NodeJS.ProcessEnv} [sourceEnv=process.env]
+ * @returns {Record<string, string>}
+ */
+export function buildSanitizedEnv(sourceEnv = process.env) {
+  const clean = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (SENSITIVE_ENV_KEY.test(k)) continue;
+    if (ENV_ALLOWLIST.has(upper)) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
 
 function classifyCommand(command) {
-  const firstWord = command.trim().split(/\s+/)[0].toLowerCase();
-  // Check dangerous first (most important for safety)
-  if (DANGEROUS_COMMANDS.test(command)) return 'dangerous';
-  if (BASH_SEARCH_COMMANDS.has(firstWord)) return 'search';
-  if (BASH_SILENT_COMMANDS.has(firstWord)) return 'silent';
-  return 'normal';
+  if (HIGH_RISK_KEYWORDS.test(command || '')) return 'dangerous';
+  if (isSafeReadOnlyCommand(command)) return 'readonly';
+  return 'mutating';
+}
+
+function terminateChildTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      try { child.kill(); } catch {}
+    }
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch {
+      try { child.kill('SIGTERM'); } catch {}
+    }
+  }
 }
 
 export const BashTool = {
   name: 'bash',
-  description: '执行 bash 命令。用于文件操作、Git 命令、构建脚本等。',
+  description: '执行系统终端命令。写操作、复合命令或高危命令需人工审批。',
   inputSchema: {
     type: 'object',
     properties: {
       command: { type: 'string', description: '要执行的命令' },
-      cwd: { type: 'string', optional: true, description: '工作目录' },
-      timeout: { type: 'number', optional: true, description: '超时（毫秒）' },
+      cwd: { type: 'string', optional: true, description: '工作目录（必须在工作区内）' },
+      timeout: { type: 'number', optional: true, description: '超时（毫秒，最大 120000）' },
     },
     required: ['command'],
   },
   accessMode: TOOL_ACCESS_MODE.EXCLUSIVE,
   timeout: 120000,
-  isReadOnly: (args) => !DANGEROUS_COMMANDS.test(args.command),
+  isReadOnly: (args) => isSafeReadOnlyCommand(args?.command),
   isConcurrencySafe: () => false,
-  isDestructive: (args) => DANGEROUS_COMMANDS.test(args.command),
-  isSystemModification: () => true,
+  isDestructive: (args) => !isSafeReadOnlyCommand(args?.command),
+  isSystemModification: (args) => !isSafeReadOnlyCommand(args?.command),
   getResourceId: () => 'bash',
 
   async call(args, options = {}) {
-    const cwd = options.context?.cwd || args.cwd || process.cwd();
+    const baseCwd = options.context?.cwd || process.cwd();
+    const workspaceRoot = options.context?.workspaceRoot || baseCwd;
+    const targetCwd = args.cwd || baseCwd;
 
-    // Security checks for working directory
-    if (isUncPath(cwd) || hasSuspiciousWindowsPathPattern(cwd)) {
-      throw new Error('Access denied: suspicious working directory');
+    const securityCheck = await validatePathSecurityAsync(targetCwd, {
+      baseDir: baseCwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+      allowDangerous: true,
+    });
+    if (!securityCheck.valid) {
+      throw new Error(`Access denied: invalid working directory (${securityCheck.error})`);
     }
 
+    const cwd = securityCheck.resolvedPath || targetCwd;
     const commandType = classifyCommand(args.command);
+    const timeout = Math.min(Math.max(1000, args.timeout || 60000), 120000);
 
     return new Promise((resolve, reject) => {
-      // Use { shell: true, detached: false } to keep child in same process group
+      let settled = false;
       const child = spawn(args.command, [], {
         shell: true,
         cwd,
-        env: { ...process.env },
-        detached: false,
+        env: buildSanitizedEnv(process.env),
+        detached: process.platform !== 'win32',
+        windowsHide: true,
       });
 
-      let stdout = '', stderr = '';
+      let stdout = '';
+      let stderr = '';
 
-      // Handle stdout - truncate if too large
       child.stdout.on('data', (data) => {
-        stdout += data.toString();
-        if (stdout.length > 50000) {
-          stdout = stdout.slice(0, 50000) + '\n[Output truncated]';
-          // Kill entire process group on Unix to stop the command
-          if (process.platform !== 'win32') {
-            try {
-              process.kill(-child.pid, 'SIGTERM');
-            } catch {}
-          } else {
-            child.kill();
+        if (stdout.length < 50000) {
+          stdout += data.toString();
+          if (stdout.length >= 50000) {
+            stdout = stdout.slice(0, 50000) + '\n[Output truncated]';
+            terminateChildTree(child);
           }
         }
       });
 
-      // Handle stderr - truncate if too large
       child.stderr.on('data', (data) => {
-        stderr += data.toString();
-        if (stderr.length > 10000) {
-          stderr = stderr.slice(0, 10000);
+        if (stderr.length < 10000) {
+          stderr += data.toString();
+          if (stderr.length > 10000) {
+            stderr = stderr.slice(0, 10000) + '\n[Stderr truncated]';
+          }
         }
       });
 
-      const timeout = args.timeout || 60000;
       const timer = setTimeout(() => {
-        // Kill entire process group (negative PID = process group on Unix)
-        if (process.platform !== 'win32' && child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGTERM'); // Kill whole group
-          } catch {
-            child.kill('SIGTERM');
-          }
-        } else {
-          child.kill();
-        }
+        if (settled) return;
+        settled = true;
+        terminateChildTree(child);
         reject(new Error(`Command timeout after ${timeout}ms`));
       }, timeout);
 
       child.on('close', (code) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         resolve({
           exit_code: code,
           stdout: stdout.slice(0, 50000),
@@ -112,6 +183,8 @@ export const BashTool = {
 
       child.on('error', (err) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         reject(err);
       });
     });

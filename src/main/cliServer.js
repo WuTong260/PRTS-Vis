@@ -1,275 +1,250 @@
 /**
- * CLI Server - Unix Domain Socket / Named Pipe server for CLI communication
+ * CLI Server - Authenticated Named Pipe / 0600 Unix Socket server powered by unified AgentEngine
+ * Features:
+ *  - Per-launch 256-bit local auth token (~/.prts-vis/cli.token, mode 0600)
+ *  - Per-connection isolated Session (zero cross-client history/cwd pollution)
+ *  - Interactive CLI tool confirmation handshake (confirm_request <-> confirm_response)
+ *  - No global process.stdout.write hijacking
  * @module main/cliServer
  */
 
 import net from 'node:net';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { agentEngine, sessionManager } from '../js/agentKernel.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-// Platform-specific socket path
-const SOCKET_PATH = process.platform === 'win32'
+const PRTS_DIR = path.join(os.homedir(), '.prts-vis');
+export const TOKEN_FILE = path.join(PRTS_DIR, 'cli.token');
+export const SOCKET_PATH = process.platform === 'win32'
   ? '\\\\.\\pipe\\prts-cli'
-  : '/tmp/prts-cli.sock';
+  : path.join(PRTS_DIR, 'prts-cli.sock');
 
-// Suppress server logs in CLI mode (passive - check if stdout is suppressed)
-const CLI_MODE = true;
+const SERVER_TOKEN = crypto.randomBytes(32).toString('hex');
+const VERBOSE = process.env.PRTS_SERVER_VERBOSE === '1';
 
-/**
- * Log only if not in CLI mode
- */
-function serverLog(...args) {
-  if (!CLI_MODE) {
-    console.log(...args);
+function logInfo(...args) {
+  if (VERBOSE) console.error('[CLI.SERVER]', ...args);
+}
+
+function writeTokenFile() {
+  if (!fs.existsSync(PRTS_DIR)) {
+    fs.mkdirSync(PRTS_DIR, { recursive: true, mode: 0o700 });
+  }
+  fs.writeFileSync(TOKEN_FILE, SERVER_TOKEN, { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(TOKEN_FILE, 0o600); } catch {}
+}
+
+function safeSend(socket, obj) {
+  if (socket && socket.writable && !socket.destroyed) {
+    socket.write(JSON.stringify(obj) + '\n');
   }
 }
 
-function serverError(...args) {
-  if (!CLI_MODE) {
-    console.error(...args);
-  }
-}
-
-// In-memory connection context store (keyed by socket identifier)
-const connectionContexts = new Map();
-
-/**
- * Create readline interface for a socket, ensuring NDJSON compliance
- * @param {net.Socket} socket
- * @returns {readline.Interface}
- */
-function createSocketInterface(socket) {
-  return readline.createInterface({
-    input: socket,
-    crlfDelay: Infinity,
-  });
-}
-
-/**
- * Handle incoming socket connections
- * @param {net.Socket} socket
- */
 function handleConnection(socket) {
-  const remoteAddress = socket.remoteAddress || 'local';
-  serverLog(`[CLI.SERVER] Client connected: ${remoteAddress}`);
+  const rl = readline.createInterface({ input: socket, crlfDelay: Infinity });
+  const pendingConfirms = new Map();
 
-  const rl = createSocketInterface(socket);
-  const context = {
+  const connState = {
+    authenticated: false,
     cwd: process.cwd(),
     terminalSize: { cols: 80, rows: 24 },
     sessionId: null,
   };
 
-  connectionContexts.set(socket, context);
-
   rl.on('line', (line) => {
     if (!line.trim()) return;
-
     let msg;
     try {
       msg = JSON.parse(line);
-    } catch (e) {
-      serverError('[CLI.SERVER] Invalid JSON:', line);
+    } catch {
+      safeSend(socket, { type: 'error', code: 'BAD_JSON', message: 'Invalid NDJSON frame' });
       return;
     }
 
-    serverLog('[CLI.SERVER] Received:', msg.type);
+    if (msg.type === 'init') {
+      handleInit(socket, connState, msg);
+      return;
+    }
+
+    if (!connState.authenticated) {
+      safeSend(socket, { type: 'error', code: 'UNAUTHORIZED', message: 'Authentication required' });
+      socket.end();
+      return;
+    }
 
     switch (msg.type) {
-      case 'init':
-        handleInit(socket, context, msg);
-        break;
       case 'execute':
-        handleExecute(socket, context, msg);
+        handleExecute(socket, connState, pendingConfirms, msg);
         break;
+      case 'confirm_response': {
+        const resolver = pendingConfirms.get(msg.requestId);
+        if (resolver) {
+          pendingConfirms.delete(msg.requestId);
+          resolver({ approved: Boolean(msg.approved), scope: msg.scope || 'once' });
+        }
+        break;
+      }
       case 'interrupt':
-        handleInterrupt(socket, context);
+        if (connState.sessionId) agentEngine.abort(connState.sessionId);
+        safeSend(socket, { type: 'interrupted', message: 'Operation cancelled' });
+        break;
+      case 'clear':
+        if (connState.sessionId) agentEngine.clear(connState.sessionId);
+        safeSend(socket, { type: 'cleared' });
         break;
       case 'heartbeat':
-        socket.write(JSON.stringify({ type: 'heartbeat_ack', timestamp: Date.now() }) + '\n');
+        safeSend(socket, { type: 'heartbeat_ack', timestamp: Date.now() });
         break;
       default:
-        serverLog('[CLI.SERVER] Unknown message type:', msg.type);
+        safeSend(socket, { type: 'error', code: 'UNKNOWN_TYPE', message: `Unknown type: ${msg.type}` });
     }
   });
 
   socket.on('close', () => {
-    serverLog('[CLI.SERVER] Client disconnected:', remoteAddress);
-    connectionContexts.delete(socket);
+    for (const resolver of pendingConfirms.values()) {
+      resolver({ approved: false, reason: 'Client disconnected' });
+    }
+    pendingConfirms.clear();
+    if (connState.sessionId) {
+      agentEngine.abort(connState.sessionId);
+    }
   });
 
   socket.on('error', (err) => {
-    serverError('[CLI.SERVER] Socket error:', err.message);
-    connectionContexts.delete(socket);
+    logInfo('Socket error:', err.message);
   });
 }
 
-/**
- * Handle init message - store connection context
- * @param {net.Socket} socket
- * @param {Object} context
- * @param {Object} msg
- */
-function handleInit(socket, context, msg) {
-  if (msg.cwd) context.cwd = msg.cwd;
-  if (msg.terminalSize) context.terminalSize = msg.terminalSize;
-  if (msg.sessionId) context.sessionId = msg.sessionId;
+function handleInit(socket, connState, msg) {
+  const clientToken = typeof msg.token === 'string' ? msg.token : '';
+  const validToken =
+    clientToken.length === SERVER_TOKEN.length &&
+    crypto.timingSafeEqual(Buffer.from(clientToken), Buffer.from(SERVER_TOKEN));
 
-  serverLog('[CLI.SERVER] Context initialized:', context.cwd);
+  if (!validToken) {
+    safeSend(socket, { type: 'error', code: 'AUTH_FAILED', message: 'Invalid CLI authentication token' });
+    socket.end();
+    return;
+  }
 
-  socket.write(JSON.stringify({
+  connState.authenticated = true;
+  if (msg.cwd) connState.cwd = msg.cwd;
+  if (msg.terminalSize) connState.terminalSize = msg.terminalSize;
+  connState.sessionId = msg.sessionId || `cli_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+  sessionManager.getOrCreate(connState.sessionId, {
+    cwd: connState.cwd,
+    workspaceRoot: connState.cwd,
+  });
+
+  safeSend(socket, {
     type: 'init_ack',
-    sessionId: context.sessionId || generateSessionId(),
-    serverVersion: '1.0.0',
-  }) + '\n');
+    sessionId: connState.sessionId,
+    serverVersion: '1.3.0',
+  });
 }
 
-/**
- * Handle execute message - real Agent flow
- * @param {net.Socket} socket
- * @param {Object} context
- * @param {Object} msg
- */
-async function handleExecute(socket, context, msg) {
-  const text = msg.text || 'Hello from CLI';
+async function handleExecute(socket, connState, pendingConfirms, msg) {
+  const text = (msg.text || '').trim();
+  if (!text) {
+    safeSend(socket, { type: 'done', messageId: `msg_${Date.now()}` });
+    return;
+  }
 
-  // Suppress server logs in CLI mode
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  process.stdout.write = () => {};
+  const cwd = msg.cwd || connState.cwd;
+  const confirmHandler = async (payload) => {
+    const requestId = `cf_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingConfirms.delete(requestId);
+        resolve({ approved: false, reason: 'CLI confirmation timeout' });
+      }, 60000);
 
-  // Dynamic import to avoid circular deps
-  const { sendMessage, abortCurrent } = await import('../js/agentKernel.js');
+      pendingConfirms.set(requestId, (decision) => {
+        clearTimeout(timer);
+        resolve(decision);
+      });
 
-  // Store abort controller for interrupt
-  const controller = new AbortController();
-  context.currentController = controller;
+      safeSend(socket, {
+        type: 'confirm_request',
+        requestId,
+        toolName: payload.toolName,
+        args: payload.args,
+        warnings: payload.warnings,
+      });
+    });
+  };
 
   try {
-    await sendMessage(
+    await agentEngine.run({
+      sessionId: connState.sessionId,
       text,
-      (chunk) => {
-        // Stream each chunk to client
-        socket.write(JSON.stringify({ type: 'chunk', data: chunk }) + '\n');
-      },
-      controller.signal,
-      { context: { cwd: context.cwd, cli: true } }
-    );
-
-    // Completion
-    socket.write(JSON.stringify({
-      type: 'done',
-      messageId: generateMessageId(),
       context: {
-        cwd: context.cwd,
-        processedAt: Date.now(),
+        cwd,
+        workspaceRoot: cwd,
+        cli: true,
+        confirmHandler,
       },
-    }) + '\n');
-
-  } catch (e) {
-    console.error('[CLI.SERVER] Agent error:', e.message);
-
-    // Check for abort
-    if (e.name === 'AbortError') {
-      socket.write(JSON.stringify({
-        type: 'interrupted',
-        message: 'Request was cancelled',
-      }) + '\n');
-      return;
-    }
-
-    // Send error to client
-    socket.write(JSON.stringify({
-      type: 'error',
-      code: 'AGENT_ERROR',
-      message: e.message,
-    }) + '\n');
-  } finally {
-    context.currentController = null;
-    // Restore stdout
-    process.stdout.write = originalWrite;
-  }
-}
-
-/**
- * Handle interrupt message - cancel current operation
- * @param {net.Socket} socket
- * @param {Object} context
- */
-function handleInterrupt(socket, context) {
-  console.log('[CLI.SERVER] Interrupt received');
-
-  if (context.currentController) {
-    context.currentController.abort();
-  }
-
-  socket.write(JSON.stringify({ type: 'interrupted', message: 'Operation cancelled' }) + '\n');
-}
-
-/**
- * Generate unique session ID
- * @returns {string}
- */
-function generateSessionId() {
-  return `session_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-}
-
-/**
- * Generate unique message ID
- * @returns {string}
- */
-function generateMessageId() {
-  return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-}
-
-/**
- * Start the CLI server
- */
-function startServer() {
-  // Clean up old socket file on Unix
-  if (process.platform !== 'win32') {
-    import('node:fs').then((fs) => {
-      try {
-        fs.unlinkSync(SOCKET_PATH);
-      } catch {
-        // Socket file doesn't exist, ignore
-      }
-      createServer();
+      onEvent: (evt) => {
+        if (evt.type === 'text') {
+          safeSend(socket, { type: 'chunk', data: evt.data });
+        } else if (evt.type === 'tool_start' || evt.type === 'tool_result' || evt.type === 'status' || evt.type === 'compaction') {
+          safeSend(socket, { type: 'event', event: evt });
+        }
+      },
     });
-  } else {
-    createServer();
+
+    safeSend(socket, {
+      type: 'done',
+      messageId: `msg_${Date.now().toString(36)}`,
+      context: { cwd, processedAt: Date.now() },
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      safeSend(socket, { type: 'interrupted', message: 'Request cancelled' });
+    } else {
+      safeSend(socket, { type: 'error', code: 'AGENT_ERROR', message: e.message });
+    }
   }
 }
 
-/**
- * Create and start the TCP server
- */
-function createServer() {
+export function startServer() {
+  writeTokenFile();
+
+  if (process.platform !== 'win32') {
+    try { fs.unlinkSync(SOCKET_PATH); } catch {}
+  }
+
   const server = net.createServer(handleConnection);
 
   server.on('error', (err) => {
-    console.error('[CLI.SERVER] Server error:', err.message);
+    console.error('[CLI.SERVER] Fatal error:', err.message);
     process.exit(1);
   });
 
   server.listen(SOCKET_PATH, () => {
-    console.log('[CLI.SERVER] Listening on:', SOCKET_PATH);
-    console.log('[CLI.SERVER] Waiting for connections...');
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(SOCKET_PATH, 0o600); } catch {}
+    }
+    logInfo('Listening on', SOCKET_PATH);
   });
 
-  // Graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n[CLI.SERVER] Shutting down...');
+  const shutdown = () => {
     server.close(() => {
-      console.log('[CLI.SERVER] Server closed');
+      try { if (process.platform !== 'win32') fs.unlinkSync(SOCKET_PATH); } catch {}
       process.exit(0);
     });
-  });
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  return server;
 }
 
-// Auto-start if run directly
-startServer();
-
-export { startServer, SOCKET_PATH };
+// Start automatically when executed directly
+if (process.argv[1] && path.resolve(process.argv[1]).endsWith('cliServer.js')) {
+  startServer();
+}

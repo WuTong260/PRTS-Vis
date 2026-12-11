@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "checkJs": false,
+    "allowJs": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.js", "bin/**/*.js", "tests/**/*.js"],
+  "exclude": ["node_modules", "dist", "release"]
+}

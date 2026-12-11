@@ -1,540 +1,947 @@
-import { start as startMainLoop } from './mainLoop.js';
-import { initParticles } from './particleEngine.js';
-import { initLogger } from './terminalLogger.js';
-import { initParallax, pauseParallax } from './parallax.js';
-import { initBootSequence, startBootSequence } from './bootSequence.js';
+/**
+ * PRTS-Vis Renderer Entry Point (v1.4.0) - 100% sandboxed (zero Node.js require),
+ * communicates exclusively through window.prtsAPI exposed by app/preload.cjs.
+ * @module js/main
+ */
+
+import { start as startMainLoop, setTargetFps, setWindowActive } from './mainLoop.js';
+import { initParticles, setHudMode, setLowPowerMode } from './particleEngine.js';
+import { initBootSequence, startBootSequence, skipBootSequence } from './bootSequence.js';
 import { STATES, transition, onEnter, is } from './stateMachine.js';
-import { sendMessage, clearHistory, abortCurrent } from './llmService.js';
-var mammoth = null;
-try { mammoth = _require('mammoth'); } catch (e) { /* mammoth not available */ }
-import { PROVIDER_PRESETS, getConfig, saveConfig } from './configManager.js';
+import {
+  sendMessage,
+  clearHistory,
+  abortCurrent,
+  getActiveSessionId,
+  setActiveSessionId,
+} from './llmService.js';
+import { PROVIDER_PRESETS, initConfig, getConfig, saveConfig } from './configManager.js';
 import { parse as markedParse } from './markedLocal.js';
-import { initSysMonitor } from './sysMonitor.js';
+import { initSysMonitor, appendSysLog, setMonitorVisible, setMonitorWindowActive } from './sysMonitor.js';
+import { initApprovalModals } from './ui/approvalModal.js';
+import { ToolCardGroup } from './ui/toolCardRenderer.js';
+import { enhanceThreatCards, updateThreatCounters } from './ui/threatCard.js';
+import { initSidebar } from './ui/sidebarPanel.js';
 
-var _require = typeof require !== 'undefined' ? require : globalThis.require;
+// ── DOM Refs ───────────────────────────────────────────────────
+const bootStage = document.getElementById('boot-stage');
+const btnSkipBoot = document.getElementById('btn-skip-boot');
+const particleCanvas = document.getElementById('particleCanvas');
+const hudContainer = document.getElementById('hud-container');
+const chatHistory = document.getElementById('chat-history');
+const chatInput = document.getElementById('chat-input');
+const btnSend = document.getElementById('btn-send');
+const btnAttachFile = document.getElementById('btn-attach-file');
+const btnQuickNewSession = document.getElementById('btn-quick-new-session');
+const btnStop = document.getElementById('btn-stop');
+const btnClear = document.getElementById('btn-clear');
+const btnConfig = document.getElementById('btn-config');
+const btnUpdate = document.getElementById('btn-update');
 
-var updateUIScale = function () {
-  var vw = window.innerWidth;
-  var vh = window.innerHeight;
-  var min = vw < vh ? vw : vh;
-  var scale = Math.max(0.5, Math.min(2.0, min / 900));
-  document.documentElement.style.setProperty('--ui-scale', scale);
-};
-updateUIScale();
-window.addEventListener('resize', updateUIScale);
+// Titlebar telemetry refs
+const tbTelemetry = document.getElementById('titlebar-telemetry');
+const tbPanelToggles = document.getElementById('titlebar-panel-toggles');
+const tbWorkspace = document.getElementById('tb-workspace');
+const tbModel = document.getElementById('tb-model');
+const tbRedact = document.getElementById('tb-redact');
+const tbHelp = document.getElementById('tb-help');
+const tbTheme = document.getElementById('tb-theme');
+const tbToggleLeft = document.getElementById('tb-toggle-left');
+const tbToggleRight = document.getElementById('tb-toggle-right');
+const ctxGaugeText = document.getElementById('ctx-gauge-text');
+const ctxGaugeFill = document.getElementById('ctx-gauge-fill');
 
-// ── DOM refs ──────────────────────────────────────────
-var bootCursor = document.getElementById('bootCursor');
-var bootText = document.getElementById('bootText');
-var mainContent = document.getElementById('mainContent');
-var progressPct = document.getElementById('progressPercent');
-var barLeft = document.getElementById('barLeft');
-var barRight = document.getElementById('barRight');
-var gapGlow = document.getElementById('gapGlow');
-var statusTag = document.getElementById('statusTag');
-var logLines = document.getElementById('logLines');
-var enterWrap = document.getElementById('enterWrap');
-var enterBtn = document.getElementById('enterBtn');
-var loadingApp = document.getElementById('loading-app');
-var blastDoors = document.getElementById('blastDoors');
-var seamGlow = document.getElementById('seamGlow');
-var clockDisplay = document.getElementById('clockDisplay');
-var wireframeSphere = document.getElementById('wireframeSphere');
-var particleCanvas = document.getElementById('particleCanvas');
-var panelLeft = document.getElementById('panelLeft');
-var panelRight = document.getElementById('panelRight');
-var hudContainer = document.getElementById('hud-container');
-var chatHistory = document.getElementById('chat-history');
-var chatInput = document.getElementById('chat-input');
-var btnConfig = document.getElementById('btn-config');
-var configModal = document.getElementById('config-modal');
-var configProvider = document.getElementById('config-provider');
-var configUrl = document.getElementById('config-url');
-var configKey = document.getElementById('config-key');
-var configModel = document.getElementById('config-model');
-var btnUpdate = document.getElementById('btn-update');
-var btnCancel = document.getElementById('btn-cancel');
-var btnApply = document.getElementById('btn-apply');
+// Config & Help modal refs
+const configModal = document.getElementById('config-modal');
+const configProvider = document.getElementById('config-provider');
+const configUrl = document.getElementById('config-url');
+const configKey = document.getElementById('config-key');
+const configKeyStatus = document.getElementById('config-key-status');
+const configModel = document.getElementById('config-model');
+const configMaxSteps = document.getElementById('config-max-steps');
+const configMaxStepsVal = document.getElementById('config-max-steps-val');
+const configTheme = document.getElementById('config-theme');
+const configRedact = document.getElementById('config-redact');
+const configSkipBoot = document.getElementById('config-skip-boot');
+const configLowPower = document.getElementById('config-low-power');
+const btnCancel = document.getElementById('btn-cancel');
+const btnApply = document.getElementById('btn-apply');
 
-// ── Clock ─────────────────────────────────────────────
-function updateClock() {
-  var now = new Date();
-  clockDisplay.textContent =
-    String(now.getHours()).padStart(2, '0') + ':' +
-    String(now.getMinutes()).padStart(2, '0') + ':' +
-    String(now.getSeconds()).padStart(2, '0');
+const helpModal = document.getElementById('help-modal');
+const btnHelpClose = document.getElementById('btn-help-close');
+
+let sidebarCtrl = null;
+let isGenerating = false;
+let updateState = 'idle'; // 'idle' | 'checking' | 'downloading' | 'ready'
+let particlesInitialized = false;
+const commandHistory = [];
+let historyCursor = -1;
+const sessionFindingsMap = new Map();
+
+function setPillLabel(el, text) {
+  if (!el) return;
+  const label = el.querySelector('.tb-label');
+  if (label) label.textContent = text;
+  else el.textContent = text;
 }
 
-// ── Transition: burst sphere ──────────────────────────
-function burstSphere() {
-  var rings = wireframeSphere.querySelectorAll('.ring');
-  pauseParallax();
-
-  // Capture current computed transforms before locking
-  var snapshots = [];
-  for (var i = 0; i < rings.length; i++) {
-    var m = getComputedStyle(rings[i]).transform;
-    snapshots.push(m === 'none' ? '' : m);
-  }
-
-  // Lock each ring at current transform (no transition active yet)
-  for (var i = 0; i < rings.length; i++) {
-    rings[i].style.transform = snapshots[i]
-      ? snapshots[i] + ' scale(1)'
-      : 'scale(1)';
-  }
-
-  // Add burst class — CSS applies .burst .ring { transition: ... }
-  wireframeSphere.classList.add('burst');
-
-  // On next frame, apply burst transforms — transitions now active
-  requestAnimationFrame(function () {
-    for (var i = 0; i < rings.length; i++) {
-      var delay = i * 0.04;
-      var scale = 2.5 + Math.random() * 3;
-      var extraRotate = (Math.random() - 0.5) * 180;
-      rings[i].style.transition =
-        'transform 1.3s cubic-bezier(0.7,0,0.3,1) ' + delay + 's, opacity 0.8s ease-out ' + (delay + 0.2) + 's';
-      rings[i].style.transform = snapshots[i]
-        ? snapshots[i] + ' scale(' + scale + ') rotate(' + extraRotate + 'deg)'
-        : 'scale(' + scale + ') rotate(' + extraRotate + 'deg)';
-      rings[i].style.opacity = '0';
-    }
-  });
+function isModelConfigured(cfg = getConfig()) {
+  if (!cfg.url) return false;
+  const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(cfg.url);
+  return Boolean(cfg.hasApiKey || isLocal);
 }
 
-// ── ENTER button ──────────────────────────────────────
-function onEnterClick() {
-  if (!is(STATES.READY)) return;
-  if (!transition(STATES.TRANSITIONING)) return;
-
-  enterBtn.disabled = true;
-  enterBtn.textContent = 'ACCESS GRANTED';
+function applyTheme(theme) {
+  const next = theme === 'babel-amber' ? 'babel-amber' : 'rhodes-cyan';
+  document.documentElement.setAttribute('data-theme', next);
+  setPillLabel(tbTheme, next === 'babel-amber' ? '巴别塔' : '罗德岛');
 }
 
-// ── Init ──────────────────────────────────────────────
-function init() {
-  updateClock();
-  setInterval(updateClock, 1000);
-
-  initParticles(particleCanvas);
-  initLogger(logLines);
-  initParallax(wireframeSphere);
-  startMainLoop();
-
-  initBootSequence({
-    bootCursor: bootCursor,
-    bootText: bootText,
-    mainContent: mainContent,
-    loadingApp: loadingApp,
-    progressPct: progressPct,
-    barLeft: barLeft,
-    barRight: barRight,
-    gapGlow: gapGlow,
-    statusTag: statusTag,
-    enterWrap: enterWrap,
-    wireframeSphere: wireframeSphere,
-    seamGlow: seamGlow,
-    panelLeft: panelLeft,
-    panelRight: panelRight,
-  });
-
-  // ── State-driven UI ────────────────────────────────
-  onEnter(STATES.LOADING, function () {
-    loadingApp.classList.add('interactive');
-  });
-
-  onEnter(STATES.READY, function () {
-    wireframeSphere.classList.add('grown');
-    barLeft.style.width = '50%';
-    barRight.style.width = '50%';
-    gapGlow.style.opacity = '1';
-    setTimeout(function () { progressPct.classList.add('fade-num'); }, 300);
-    setTimeout(function () {
-      enterWrap.classList.add('visible');
-      seamGlow.style.opacity = '0';
-      seamGlow.style.transition = 'opacity 0.5s ease';
-      panelLeft.classList.add('visible');
-      panelRight.classList.add('visible');
-    }, 700);
-  });
-
-  onEnter(STATES.TRANSITIONING, function () {
-    burstSphere();
-    setTimeout(function () {
-      blastDoors.classList.add('open');
-      setTimeout(function () {
-        loadingApp.style.opacity = '0';
-        loadingApp.style.transition = 'opacity 0.2s ease';
-      }, 300);
-      setTimeout(function () {
-        blastDoors.style.opacity = '0';
-        blastDoors.style.transition = 'opacity 0.3s ease';
-      }, 800);
-      setTimeout(function () {
-        transition(STATES.SYSTEM_ONLINE);
-      }, 800);
-    }, 700);
-  });
-
-  enterBtn.addEventListener('click', onEnterClick);
-
-  // ── HUD: SYSTEM_ONLINE ──────────────────────────────
-  onEnter(STATES.SYSTEM_ONLINE, function () {
-    loadingApp.style.display = 'none';
-    blastDoors.style.display = 'none';
-    hudContainer.classList.remove('hidden');
-    initSysMonitor();
-
-    var cfg = getConfig();
-    if (!cfg.apiKey) {
-      appendMessage('ai', '[SYS] 未检测到 API 密钥。请点击 [SYS.CONFIG] 配置您的 Provider 凭证以激活安全审计内核。');
-    }
-
-    chatInput.focus();
-  });
-
-  function wrapThreatCards(html) {
-    if (html.indexOf('[THREAT]') === -1) return html;
-
-    var level = 'info';
-    if (/critical|highest|critical/i.test(html)) level = 'high';
-    else if (/medium|high|warning/i.test(html)) level = 'medium';
-
-    var cardHtml = '<div class="threat-card level-' + level + '">';
-
-    // Extract the h3 header
-    var h3Match = html.match(/<h3>\[THREAT\](.*?)<\/h3>/i);
-    if (h3Match) {
-      cardHtml += '<div class="card-header"><span class="pulse-dot"></span>[THREAT]' + h3Match[1] + '</div>';
-      html = html.replace(h3Match[0], '');
-    }
-
-    cardHtml += '<div class="card-body">' + html + '</div>';
-    cardHtml += '</div>';
-    return cardHtml;
+function refreshTitlebarTelemetry() {
+  const cfg = getConfig();
+  const wsName = cfg.workspaceRoot ? cfg.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() : '';
+  if (tbWorkspace) {
+    setPillLabel(tbWorkspace, wsName || '选择项目');
+    tbWorkspace.title = cfg.workspaceRoot
+      ? `当前审计项目：${cfg.workspaceRoot}（点击切换）`
+      : '点击选择要审计的项目目录';
+    tbWorkspace.classList.toggle('active-ok', Boolean(wsName));
+    tbWorkspace.classList.toggle('is-primary', !wsName);
   }
-
-  function appendMessage(role, text) {
-    var div = document.createElement('div');
-    div.className = 'chat-msg ' + role;
-    div.textContent = text;
-    chatHistory.appendChild(div);
-    chatHistory.scrollTop = chatHistory.scrollHeight;
+  if (tbModel) {
+    const ready = isModelConfigured(cfg);
+    setPillLabel(tbModel, ready ? (cfg.model || cfg.provider || '已配置') : '配置模型');
+    tbModel.title = ready
+      ? `当前模型：${cfg.provider} / ${cfg.model}（点击修改配置）`
+      : '尚未配置 AI 模型，点击立即设置';
+    tbModel.classList.toggle('active-warn', !ready);
+    tbModel.classList.toggle('active-ok', ready);
   }
+  if (tbRedact) {
+    const on = cfg.redactSecrets !== false;
+    setPillLabel(tbRedact, on ? '脱敏保护' : '脱敏已关');
+    tbRedact.classList.toggle('active-ok', on);
+    tbRedact.classList.toggle('active-warn', !on);
+  }
+  applyTheme(cfg.theme);
+}
 
-  // ── Config panel ───────────────────────────────────
-  document.getElementById('btn-clear').addEventListener('click', function () {
-    clearHistory();
-    chatHistory.innerHTML = '';
-    var clearMsg = document.createElement('div');
-    clearMsg.className = 'chat-msg ai';
-    clearMsg.textContent = '[SYS] 聊天记忆已清空。';
-    chatHistory.appendChild(clearMsg);
-    setTimeout(function () {
-      if (clearMsg.parentNode) clearMsg.remove();
-    }, 2000);
-  });
+function updateContextGauge(tokenUsage) {
+  if (!tokenUsage || !ctxGaugeText || !ctxGaugeFill) return;
+  const pct = Math.min(100, Math.round((tokenUsage.ratio || 0) * 100));
+  ctxGaugeText.textContent = `CTX ${pct}%`;
+  ctxGaugeFill.style.width = `${pct}%`;
+  ctxGaugeFill.className = 'ctx-gauge-fill' + (pct >= 85 ? ' danger' : pct >= 70 ? ' warn' : '');
+}
 
-  btnConfig.addEventListener('click', function () {
-    var cfg = getConfig();
-    configProvider.value = cfg.provider || 'Custom';
-    configUrl.value = cfg.url || '';
-    configKey.value = cfg.apiKey || '';
-    configModel.value = cfg.model || '';
-    configModal.classList.remove('hidden');
-  });
+function scrollChatToBottom() {
+  chatHistory.scrollTop = chatHistory.scrollHeight;
+}
 
-  configProvider.addEventListener('change', function () {
-    var preset = PROVIDER_PRESETS[configProvider.value];
-    if (!preset) return;
-    if (configProvider.value !== 'Custom') {
-      configUrl.value = preset.url;
-      configModel.value = preset.model;
-      appendMessage('ai', '[SYS] Vendor profile loaded: ' + configProvider.value);
-    }
-  });
+function syncMaxStepsDisplay(val) {
+  const clamped = Math.min(60, Math.max(10, Math.round(Number(val) || 25)));
+  if (configMaxSteps) configMaxSteps.value = String(clamped);
+  if (configMaxStepsVal) configMaxStepsVal.textContent = `${clamped} 步`;
+}
 
-  btnCancel.addEventListener('click', function () {
-    configModal.classList.add('hidden');
-  });
+function openConfigModal() {
+  const c = getConfig();
+  configProvider.value = c.provider || 'DeepSeek';
+  configUrl.value = c.url || '';
+  configKey.value = '';
+  configKeyStatus.textContent = c.hasApiKey ? `已加密保存 ${c.apiKeyMasked || ''}` : '未配置';
+  configModel.value = c.model || '';
+  syncMaxStepsDisplay(c.maxSteps ?? 25);
+  configTheme.value = c.theme || 'rhodes-cyan';
+  configRedact.checked = c.redactSecrets !== false;
+  configSkipBoot.checked = Boolean(c.skipBootAnimation);
+  if (configLowPower) configLowPower.checked = Boolean(c.lowPowerMode);
+  configModal.classList.remove('hidden');
+}
 
-  btnApply.addEventListener('click', async function () {
-    console.log('[MAIN] btnApply clicked');
-    try {
-      await saveConfig({
-        provider: configProvider.value,
-        url: configUrl.value.trim(),
-        apiKey: configKey.value.trim(),
-        model: configModel.value.trim(),
-      });
-      console.log('[MAIN] saveConfig completed');
-    } catch (e) {
-      console.error('[MAIN] saveConfig failed:', e.message);
-    }
-    configModal.classList.add('hidden');
-    appendMessage('ai', '[SYS] Configuration Updated.');
-  });
+function openHelpModal() {
+  helpModal?.classList.remove('hidden');
+}
 
-  document.querySelector('.config-overlay').addEventListener('click', function () {
-    configModal.classList.add('hidden');
-  });
+function appendSystemMessage(text) {
+  removeWelcomeDeck();
+  const div = document.createElement('div');
+  div.className = 'chat-msg sys';
+  div.textContent = text;
+  chatHistory.appendChild(div);
+  scrollChatToBottom();
+}
 
-  chatInput.addEventListener('keydown', function (e) {
-    if (e.key !== 'Enter') return;
-    var text = chatInput.value.trim();
-    if (!text) return;
+function appendUserMessage(text) {
+  removeWelcomeDeck();
+  const div = document.createElement('div');
+  div.className = 'chat-msg user';
+  div.textContent = text;
+  chatHistory.appendChild(div);
+  scrollChatToBottom();
+}
 
-    appendMessage('user', text);
-    chatInput.value = '';
+function removeWelcomeDeck() {
+  const deck = chatHistory.querySelector('.welcome-deck');
+  if (deck) deck.remove();
+}
 
-    // Abort previous request if still running
-    abortCurrent();
+function hasWelcomeDeck() {
+  return Boolean(chatHistory.querySelector('.welcome-deck'));
+}
 
-    var aiDiv = document.createElement('div');
-    aiDiv.className = 'chat-msg ai markdown-body';
-    chatHistory.appendChild(aiDiv);
+function renderWelcomeDeck() {
+  const cfg = getConfig();
+  const modelOk = isModelConfigured(cfg);
+  const wsOk = Boolean(cfg.workspaceRoot);
+  const wsName = wsOk ? cfg.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() : '';
 
-    var currentAiText = '';
-    var thinkingDots = document.createElement('span');
-    thinkingDots.className = 'thinking-indicator';
-    thinkingDots.innerHTML = '<span></span><span></span><span></span>';
-    chatHistory.appendChild(thinkingDots);
-    chatHistory.scrollTop = chatHistory.scrollHeight;
-    var firstChunk = true;
+  chatHistory.innerHTML = '';
+  const deck = document.createElement('div');
+  deck.className = 'welcome-deck';
+  deck.innerHTML = `
+    <div class="welcome-header">
+      <div class="welcome-title-group">
+        <svg class="welcome-brand-mark title-brand-mark" viewBox="0 0 1024 1024" aria-hidden="true">
+          <path class="mark-slab" d="M260 120H460V880H100V280Z"/>
+          <path class="mark-slab" d="M564 120H924V720L764 880H564Z"/>
+          <rect class="mark-seam" x="488" y="320" width="48" height="360" rx="8"/>
+        </svg>
+        <span class="welcome-title">PRTS-Vis 安全审计工作台</span>
+      </div>
+      <span class="welcome-tag">SANDBOX · v1.4</span>
+    </div>
+    <p class="welcome-desc">
+      连接 AI 模型并挂载项目目录即可启动自动化安全审计，或直接拖入单个源码/配置文件进行分析（敏感凭证会在本地自动脱敏）。
+    </p>
+    <div class="onboarding-steps">
+      <div class="ob-step ${modelOk ? 'done' : ''}">
+        <div class="ob-step-info">
+          <span class="ob-step-title">第 1 步：连接 AI 模型</span>
+          <span class="ob-step-status">${modelOk ? `已就绪 · ${cfg.model || cfg.provider}` : '未配置 API Key 或本地 Ollama'}</span>
+        </div>
+        <button type="button" class="tactical-btn ${modelOk ? 'ghost' : 'primary'}" data-ob-action="config">${modelOk ? '修改' : '立即配置'}</button>
+      </div>
+      <div class="ob-step ${wsOk ? 'done' : ''}">
+        <div class="ob-step-info">
+          <span class="ob-step-title">第 2 步：选择审计项目</span>
+          <span class="ob-step-status">${wsOk ? `已挂载 · ${wsName}` : '尚未选择本地代码目录'}</span>
+        </div>
+        <button type="button" class="tactical-btn ${wsOk ? 'ghost' : 'primary'}" data-ob-action="workspace">${wsOk ? '切换' : '选择目录'}</button>
+      </div>
+    </div>
+    <div class="quick-chips">
+      <button type="button" class="quick-chip" data-needs-workspace="true" data-prompt="请使用 scan_dependencies 扫描当前工作区的依赖清单，识别已知 CVE 漏洞并给出升级建议。">
+        <span class="quick-chip-head">
+          <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l5.5 3v6L8 14l-5.5-3V5L8 2z"/><path d="M2.5 5L8 8l5.5-3M8 8v6"/></svg>
+          <span>一键扫描项目依赖漏洞</span>
+        </span>
+        <small>自动解析 package-lock / requirements / go.mod 并联网核验 OSV 漏洞库</small>
+      </button>
+      <button type="button" class="quick-chip" data-needs-workspace="true" data-prompt="请搜索当前工作区中的配置文件并调用 analyze_config_leak 检查是否存在硬编码密钥或敏感凭证泄露。">
+        <span class="quick-chip-head">
+          <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.5" cy="8.5" r="2.8"/><path d="M8 8.5h6M12 8.5v2M14 8.5v1.5"/></svg>
+          <span>排查硬编码密钥泄露</span>
+        </span>
+        <small>规则 + 高熵检测，敏感凭证在本地自动脱敏后再交由 AI 分析</small>
+      </button>
+      <button type="button" class="quick-chip" data-action="attach-file">
+        <span class="quick-chip-head">
+          <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2v3.5H13"/></svg>
+          <span>上传单个文件进行安全审计</span>
+        </span>
+        <small>支持源码、配置文件、日志与 .docx 文档（无需先选择整个项目）</small>
+      </button>
+      <button type="button" class="quick-chip" data-prompt="请分别通过本地库与在线情报查询 Redis 5.0.5 与 Log4j 2.14.1 的高危漏洞详情并输出标准威胁报告。">
+        <span class="quick-chip-head">
+          <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l5 2v4c0 3.2-2.2 5.4-5 6.2C5.2 13.4 3 11.2 3 8V4l5-2z"/></svg>
+          <span>查询组件 CVE 漏洞情报</span>
+        </span>
+        <small>无需挂载目录，立即体验本地 SemVer 匹配 + OSV/GHSA 实时聚合</small>
+      </button>
+    </div>
+  `;
 
-    var controller = new AbortController();
+  deck.querySelector('[data-ob-action="config"]')?.addEventListener('click', openConfigModal);
+  deck.querySelector('[data-ob-action="workspace"]')?.addEventListener('click', handleSelectWorkspace);
 
-    sendMessage(text, function (chunk) {
-      if (firstChunk) {
-        firstChunk = false;
-        if (thinkingDots.parentNode) thinkingDots.remove();
+  deck.querySelectorAll('.quick-chip').forEach((chip) => {
+    chip.addEventListener('click', async () => {
+      if (chip.dataset.action === 'attach-file') {
+        await handleAttachFiles();
+        return;
       }
-      currentAiText += chunk;
-      aiDiv.innerHTML = markedParse(currentAiText);
-      chatHistory.scrollTop = chatHistory.scrollHeight;
-    }, controller.signal).then(function () {
-      aiDiv.innerHTML = wrapThreatCards(markedParse(currentAiText));
-      var cards = aiDiv.querySelectorAll('.threat-card');
-      for (var ci = 0; ci < cards.length; ci++) cards[ci].classList.add('entered');
-      chatHistory.scrollTop = chatHistory.scrollHeight;
-    }).catch(function (err) {
-      if (thinkingDots.parentNode) thinkingDots.remove();
-      if (err.name !== 'AbortError') aiDiv.textContent = '[ERR] ' + err.message;
-    }).finally(function () {
-      chatInput.focus();
+      const needsWs = chip.dataset.needsWorkspace === 'true';
+      if (needsWs && !getConfig().workspaceRoot) {
+        const picked = await handleSelectWorkspace();
+        if (!picked) return;
+      }
+      if (chip.dataset.prompt) {
+        submitPrompt(chip.dataset.prompt);
+      }
     });
   });
 
-  // ── Horizontal resizer ──────────────────────────────
-  var hResizer = document.querySelector('.resizer-horizontal');
-  var leftSidebar = document.getElementById('left-sidebar');
-  hResizer.addEventListener('mousedown', function (e) {
+  chatHistory.appendChild(deck);
+}
+
+/**
+ * Render an inline diagnostic error card inside an existing AI bubble.
+ */
+function renderInlineErrorCard(aiDiv, mdBody, message, retryPayload) {
+  aiDiv.classList.add('has-error');
+  mdBody.innerHTML = '';
+
+  const card = document.createElement('div');
+  card.className = 'chat-error-card';
+
+  const title = document.createElement('div');
+  title.className = 'chat-error-title';
+  title.innerHTML = `<svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2L14 13H2L8 2.2z"/><path d="M8 6.2v3.2"/><circle cx="8" cy="11.2" r="0.6" fill="currentColor" stroke="none"/></svg><span>请求未能完成</span>`;
+
+  const msgEl = document.createElement('div');
+  msgEl.className = 'chat-error-msg';
+  msgEl.textContent = message || '发生未知错误，请检查网络连接或模型配置。';
+
+  const actions = document.createElement('div');
+  actions.className = 'chat-error-actions';
+
+  if (retryPayload) {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'tactical-btn primary';
+    retryBtn.textContent = '重试本次请求';
+    retryBtn.addEventListener('click', () => {
+      aiDiv.remove();
+      submitPrompt(retryPayload.cleanText, {
+        displayText: retryPayload.displayText,
+        skipUserBubble: true,
+      });
+    });
+    actions.appendChild(retryBtn);
+  }
+
+  const cfgBtn = document.createElement('button');
+  cfgBtn.type = 'button';
+  cfgBtn.className = 'tactical-btn ghost';
+  cfgBtn.textContent = '检查模型配置';
+  cfgBtn.addEventListener('click', openConfigModal);
+  actions.appendChild(cfgBtn);
+
+  card.appendChild(title);
+  card.appendChild(msgEl);
+  card.appendChild(actions);
+  mdBody.appendChild(card);
+  scrollChatToBottom();
+}
+
+/**
+ * Unified prompt submission with 60ms throttled Markdown rendering, collapsible Tool Cards,
+ * Threat Card v2 enhancement, inline error recovery, and AbortController/[STOP] support.
+ */
+async function submitPrompt(text, { displayText, skipUserBubble = false } = {}) {
+  const cleanText = (text || '').trim();
+  if (!cleanText) return;
+
+  if (isGenerating) {
+    await abortCurrent();
+  }
+
+  if (!skipUserBubble) {
+    commandHistory.push(displayText || cleanText);
+    if (commandHistory.length > 50) commandHistory.shift();
+    historyCursor = commandHistory.length;
+    appendUserMessage(displayText || cleanText);
+  } else {
+    removeWelcomeDeck();
+  }
+
+  isGenerating = true;
+  btnStop?.classList.remove('hidden');
+
+  const aiDiv = document.createElement('div');
+  aiDiv.className = 'chat-msg ai';
+  chatHistory.appendChild(aiDiv);
+
+  const toolCards = new ToolCardGroup(aiDiv);
+  const mdBody = document.createElement('div');
+  mdBody.className = 'markdown-body';
+  aiDiv.appendChild(mdBody);
+
+  const thinkingDots = document.createElement('span');
+  thinkingDots.className = 'thinking-indicator';
+  thinkingDots.innerHTML = '<span></span><span></span><span></span>';
+  aiDiv.appendChild(thinkingDots);
+  scrollChatToBottom();
+
+  let currentAiText = '';
+  let renderTimer = null;
+  let errorRendered = false;
+
+  const flushRender = () => {
+    renderTimer = null;
+    if (errorRendered) return;
+    mdBody.innerHTML = markedParse(currentAiText);
+    scrollChatToBottom();
+  };
+
+  const scheduleRender = () => {
+    if (!renderTimer) {
+      renderTimer = setTimeout(flushRender, 60);
+    }
+  };
+
+  const retryPayload = { cleanText, displayText };
+
+  try {
+    const sessionId = getActiveSessionId();
+    const res = await sendMessage(cleanText, (evt) => {
+      if (evt.type === 'text') {
+        if (thinkingDots.parentNode) thinkingDots.remove();
+        currentAiText += evt.data || '';
+        scheduleRender();
+      } else if (evt.type === 'tool_start') {
+        if (thinkingDots.parentNode) thinkingDots.remove();
+        toolCards.onToolStart(evt);
+        appendSysLog(`TOOL ▶ ${evt.name}`);
+        scrollChatToBottom();
+      } else if (evt.type === 'tool_confirm_pending') {
+        toolCards.onToolConfirmPending(evt);
+        appendSysLog(`等待确认: ${evt.name}`, 'warn');
+      } else if (evt.type === 'tool_result') {
+        toolCards.onToolResult(evt);
+        const statusTagText = evt.denied
+          ? 'DENIED'
+          : (evt.success ? `OK ${evt.durationMs || 0}ms` : `FAIL ${evt.durationMs || 0}ms`);
+        appendSysLog(`TOOL ■ ${evt.name} (${statusTagText})`, evt.success ? 'info' : 'warn');
+        sidebarCtrl?.refreshTasks(sessionId);
+      } else if (evt.type === 'status' || evt.type === 'compaction') {
+        appendSysLog(evt.message, evt.status === 'warning' ? 'warn' : 'info');
+      } else if (evt.type === 'token_usage') {
+        updateContextGauge(evt.tokenUsage);
+      } else if (evt.type === 'interrupted') {
+        if (thinkingDots.parentNode) thinkingDots.remove();
+        currentAiText += `\n\n${evt.message || '[SYS] 请求已中断。'}`;
+        flushRender();
+      } else if (evt.type === 'error') {
+        if (thinkingDots.parentNode) thinkingDots.remove();
+        if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+        errorRendered = true;
+        renderInlineErrorCard(aiDiv, mdBody, evt.message, retryPayload);
+        appendSysLog(`ERR: ${evt.message}`, 'err');
+      } else if (evt.type === 'done') {
+        if (thinkingDots.parentNode) thinkingDots.remove();
+        if (renderTimer) { clearTimeout(renderTimer); flushRender(); }
+        enhanceThreatCards(mdBody);
+        if (Array.isArray(evt.findings) && evt.findings.length > 0) {
+          const existing = sessionFindingsMap.get(sessionId) || [];
+          const merged = [...existing, ...evt.findings];
+          sessionFindingsMap.set(sessionId, merged);
+          updateThreatCounters(merged);
+        }
+        if (evt.tokenUsage) updateContextGauge(evt.tokenUsage);
+        sidebarCtrl?.refreshSessions(sessionId);
+        sidebarCtrl?.refreshTasks(sessionId);
+        scrollChatToBottom();
+      }
+    }, { sessionId });
+
+    if (res && res.success === false && !errorRendered) {
+      if (thinkingDots.parentNode) thinkingDots.remove();
+      errorRendered = true;
+      renderInlineErrorCard(aiDiv, mdBody, res.error || '请求失败', retryPayload);
+    }
+  } catch (err) {
+    if (thinkingDots.parentNode) thinkingDots.remove();
+    if (!errorRendered) {
+      errorRendered = true;
+      renderInlineErrorCard(aiDiv, mdBody, err.message, retryPayload);
+    }
+  } finally {
+    if (renderTimer) { clearTimeout(renderTimer); flushRender(); }
+    isGenerating = false;
+    btnStop?.classList.add('hidden');
+    chatInput.focus();
+  }
+}
+
+async function handleSelectWorkspace() {
+  if (!window.prtsAPI?.selectWorkspace) return false;
+  const res = await window.prtsAPI.selectWorkspace();
+  if (res?.blocked) {
+    appendSystemMessage(`[SYS] ${res.error}`);
+    appendSysLog(res.error, 'warn');
+    return false;
+  }
+  if (res && !res.canceled && res.path) {
+    await window.prtsAPI.setSessionWorkspace(getActiveSessionId(), res.path);
+    await initConfig();
+    refreshTitlebarTelemetry();
+    sidebarCtrl?.refreshFiles(res.path);
+    if (hasWelcomeDeck()) {
+      renderWelcomeDeck();
+    } else {
+      appendSystemMessage(`[SYS] 审计项目目录已切换至：${res.path}`);
+    }
+    appendSysLog(`WORKSPACE: ${res.path}`);
+    return true;
+  }
+  return false;
+}
+
+async function analyzeLocalFilePaths(filePaths) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return;
+  for (const filePath of filePaths) {
+    if (!filePath || !window.prtsAPI?.parseDroppedFile) continue;
+    const baseName = filePath.split(/[\\/]/).pop() || filePath;
+    appendSystemMessage(`[SYS] 正在本地安全解析并脱敏文件：${baseName}...`);
+    const parsed = await window.prtsAPI.parseDroppedFile(filePath);
+    if (!parsed.success) {
+      appendSystemMessage(`[SYS] 解析失败 (${baseName})：${parsed.error}`);
+      continue;
+    }
+
+    sidebarCtrl?.addUploadedFile({ name: parsed.name, path: parsed.path });
+    const redactNote = parsed.redactedCount > 0
+      ? `（本地已自动脱敏 ${parsed.redactedCount} 处敏感凭证）`
+      : '';
+    const prompt = `[SYSTEM_ACTION: FILE_UPLOAD]\n文件名: ${parsed.name}\n文件内容如下:\n---\n${parsed.content}\n---\n请对该文件进行安全审计与核心内容分析，如发现漏洞或配置风险请按 [THREAT] 格式报告。`;
+    await submitPrompt(prompt, { displayText: `[文件] ${parsed.name} (${(parsed.size / 1024).toFixed(1)} KB) ${redactNote}` });
+  }
+}
+
+async function handleAttachFiles() {
+  if (!window.prtsAPI?.selectFiles) return;
+  const res = await window.prtsAPI.selectFiles();
+  if (!res || res.canceled || !res.paths?.length) return;
+  await analyzeLocalFilePaths(res.paths);
+}
+
+async function handleCreateNewSession() {
+  if (!window.prtsAPI?.createSession) return;
+  const created = await window.prtsAPI.createSession();
+  if (created?.id) await loadSessionView(created.id);
+}
+
+async function loadSessionView(sessionId) {
+  setActiveSessionId(sessionId);
+  if (!window.prtsAPI?.getSessionMessages) return;
+  const data = await window.prtsAPI.getSessionMessages(sessionId);
+  const msgs = data?.messages || [];
+  const findings = data?.findings || [];
+  sessionFindingsMap.set(sessionId, findings);
+  updateThreatCounters(findings);
+
+  if (msgs.length === 0) {
+    renderWelcomeDeck();
+  } else {
+    chatHistory.innerHTML = '';
+    for (const m of msgs) {
+      if (m.role === 'user') {
+        appendUserMessage(m.content);
+      } else if (m.role === 'assistant') {
+        const aiDiv = document.createElement('div');
+        aiDiv.className = 'chat-msg ai';
+        const mdBody = document.createElement('div');
+        mdBody.className = 'markdown-body';
+        mdBody.innerHTML = markedParse(m.content);
+        enhanceThreatCards(mdBody);
+        aiDiv.appendChild(mdBody);
+        chatHistory.appendChild(aiDiv);
+      }
+    }
+    scrollChatToBottom();
+  }
+  sidebarCtrl?.refreshSessions(sessionId);
+  sidebarCtrl?.refreshTasks(sessionId);
+}
+
+// ── Initialization ─────────────────────────────────────────────
+async function init() {
+  const cfg = await initConfig();
+  applyTheme(cfg.theme);
+  setLowPowerMode(Boolean(cfg.lowPowerMode));
+
+  if (window.prtsAPI?.onWindowFocusChange) {
+    window.prtsAPI.onWindowFocusChange(({ active }) => {
+      setWindowActive(active);
+      setMonitorWindowActive(active);
+    });
+  }
+
+  initBootSequence({ bootStage });
+  initApprovalModals();
+
+  // Synchronously paint the static HUD shell behind the opaque boot doors (ZERO IPC, ZERO layout during boot!)
+  hudContainer.classList.remove('hidden');
+  refreshTitlebarTelemetry();
+  renderWelcomeDeck();
+
+  let hudHydrated = false;
+  const hydrateHudAfterBoot = async () => {
+    if (hudHydrated) return;
+    hudHydrated = true;
+
+    const latestCfg = getConfig();
+    const showMonitor = Boolean(latestCfg.showMonitorPanel);
+    initSysMonitor({ initiallyVisible: showMonitor });
+    if (tbToggleRight) tbToggleRight.classList.toggle('is-toggle-on', showMonitor);
+
+    sidebarCtrl = initSidebar({
+      onSelectFile: (filePath) => {
+        const prefix = chatInput.value ? `${chatInput.value} ` : '';
+        chatInput.value = `${prefix}请审计文件：${filePath}`;
+        chatInput.style.height = 'auto';
+        chatInput.style.height = `${Math.min(180, chatInput.scrollHeight)}px`;
+        chatInput.focus();
+      },
+      onSelectWorkspace: handleSelectWorkspace,
+      onSwitchSession: (id) => loadSessionView(id),
+      onCreateSession: handleCreateNewSession,
+      onDeleteSession: async (id) => {
+        if (!window.prtsAPI?.deleteSession) return;
+        await window.prtsAPI.deleteSession(id);
+        await loadSessionView('default');
+      },
+    });
+
+    await sidebarCtrl.refreshFiles();
+    await loadSessionView('default');
+
+    if (!particlesInitialized) {
+      particlesInitialized = true;
+      setTargetFps(24);
+      setHudMode(true);
+      initParticles(particleCanvas);
+      startMainLoop();
+      if (getConfig().lowPowerMode) setLowPowerMode(true);
+    }
+  };
+
+  // Run all main-process IPC & reveal titlebar telemetry strictly AFTER doors have finished opening
+  onEnter(STATES.SYSTEM_ONLINE, async () => {
+    tbTelemetry?.classList.remove('hidden');
+    tbPanelToggles?.classList.remove('hidden');
+    await hydrateHudAfterBoot();
+    chatInput.focus();
+  });
+
+  // Boot skip via button, stage click, or keyboard (Space/Enter/Escape while not yet SYSTEM_ONLINE)
+  btnSkipBoot?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    skipBootSequence();
+  });
+  bootStage?.addEventListener('click', () => {
+    if (!is(STATES.SYSTEM_ONLINE)) skipBootSequence();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!is(STATES.SYSTEM_ONLINE) && (e.code === 'Space' || e.key === 'Enter' || e.key === 'Escape')) {
+      e.preventDefault();
+      skipBootSequence();
+      return;
+    }
+    if (e.key === 'Escape') {
+      configModal?.classList.add('hidden');
+      helpModal?.classList.add('hidden');
+    }
+  });
+
+  // ── Chat History Event Delegation (Safe External Links + Copy Code Button) ──
+  chatHistory.addEventListener('click', (e) => {
+    const link = e.target.closest('a[href]');
+    if (link) {
+      e.preventDefault();
+      window.prtsAPI?.openExternal(link.getAttribute('href'));
+      return;
+    }
+    const copyBtn = e.target.closest('.btn-copy-code');
+    if (copyBtn) {
+      const codeEl = copyBtn.closest('.code-block-wrap')?.querySelector('pre code');
+      if (codeEl && navigator.clipboard) {
+        navigator.clipboard.writeText(codeEl.textContent || '').then(() => {
+          copyBtn.textContent = '已复制';
+          setTimeout(() => { copyBtn.textContent = '复制'; }, 1400);
+        }).catch(() => {});
+      }
+    }
+  });
+
+  // ── Chat Input (IME-safe + Shift+Enter newline + Up/Down history + Send button) ──
+  const triggerSendFromInput = () => {
+    const text = chatInput.value.trim();
+    if (!text) return;
+    chatInput.value = '';
+    chatInput.style.height = 'auto';
+    submitPrompt(text);
+  };
+
+  chatInput.addEventListener('input', () => {
+    chatInput.style.height = 'auto';
+    chatInput.style.height = `${Math.min(180, chatInput.scrollHeight)}px`;
+  });
+
+  chatInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      triggerSendFromInput();
+      return;
+    }
+
+    if (e.key === 'ArrowUp' && !chatInput.value.includes('\n') && commandHistory.length > 0) {
+      if (historyCursor > 0) {
+        e.preventDefault();
+        historyCursor--;
+        chatInput.value = commandHistory[historyCursor];
+      }
+    } else if (e.key === 'ArrowDown' && !chatInput.value.includes('\n') && commandHistory.length > 0) {
+      if (historyCursor < commandHistory.length - 1) {
+        e.preventDefault();
+        historyCursor++;
+        chatInput.value = commandHistory[historyCursor];
+      } else if (historyCursor === commandHistory.length - 1) {
+        historyCursor = commandHistory.length;
+        chatInput.value = '';
+      }
+    }
+  });
+
+  btnSend?.addEventListener('click', triggerSendFromInput);
+  btnAttachFile?.addEventListener('click', handleAttachFiles);
+  btnQuickNewSession?.addEventListener('click', handleCreateNewSession);
+  btnStop?.addEventListener('click', () => abortCurrent());
+
+  btnClear?.addEventListener('click', async () => {
+    const sid = getActiveSessionId();
+    await clearHistory(sid);
+    sessionFindingsMap.set(sid, []);
+    updateThreatCounters([]);
+    renderWelcomeDeck();
+    appendSysLog('已清空当前对话记录。');
+  });
+
+  // ── Export Audit Report Buttons ────────────────────────────
+  document.getElementById('btn-export-md')?.addEventListener('click', async () => {
+    const res = await window.prtsAPI?.exportAuditReport(getActiveSessionId(), 'markdown');
+    if (res?.success) appendSystemMessage(`[SYS] Markdown 审计报告已导出：${res.path}`);
+  });
+  document.getElementById('btn-export-sarif')?.addEventListener('click', async () => {
+    const res = await window.prtsAPI?.exportAuditReport(getActiveSessionId(), 'sarif');
+    if (res?.success) appendSystemMessage(`[SYS] SARIF 2.1.0 审计报告已导出：${res.path}`);
+  });
+
+  // ── Titlebar Controls ──────────────────────────────────────
+  tbWorkspace?.addEventListener('click', handleSelectWorkspace);
+  tbModel?.addEventListener('click', openConfigModal);
+  tbRedact?.addEventListener('click', openConfigModal);
+  tbHelp?.addEventListener('click', openHelpModal);
+
+  tbTheme?.addEventListener('click', async () => {
+    const next = getConfig().theme === 'babel-amber' ? 'rhodes-cyan' : 'babel-amber';
+    await saveConfig({ theme: next });
+    applyTheme(next);
+  });
+
+  const leftSidebar = document.getElementById('left-sidebar');
+  const rightPanel = document.getElementById('sys-monitor-panel');
+  tbToggleLeft?.addEventListener('click', () => {
+    const isNowVisible = !leftSidebar?.classList.toggle('collapsed');
+    tbToggleLeft.classList.toggle('is-toggle-on', isNowVisible);
+  });
+  tbToggleRight?.addEventListener('click', async () => {
+    if (!rightPanel) return;
+    const isNowVisible = !rightPanel.classList.toggle('collapsed');
+    tbToggleRight.classList.toggle('is-toggle-on', isNowVisible);
+    setMonitorVisible(isNowVisible);
+    await saveConfig({ showMonitorPanel: isNowVisible });
+  });
+
+  // ── Help Modal ─────────────────────────────────────────────
+  btnHelpClose?.addEventListener('click', () => helpModal?.classList.add('hidden'));
+  document.querySelector('[data-close-modal="help-modal"]')?.addEventListener('click', () => {
+    helpModal?.classList.add('hidden');
+  });
+  helpModal?.querySelectorAll('[data-help-prompt]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      helpModal.classList.add('hidden');
+      if (btn.dataset.needsWorkspace === 'true' && !getConfig().workspaceRoot) {
+        const picked = await handleSelectWorkspace();
+        if (!picked) return;
+      }
+      submitPrompt(btn.dataset.helpPrompt);
+    });
+  });
+
+  // ── Config Modal ───────────────────────────────────────────
+  btnConfig?.addEventListener('click', openConfigModal);
+  btnCancel?.addEventListener('click', () => configModal.classList.add('hidden'));
+  document.querySelector('[data-close-modal="config-modal"]')?.addEventListener('click', () => {
+    configModal.classList.add('hidden');
+  });
+
+  configMaxSteps?.addEventListener('input', () => {
+    syncMaxStepsDisplay(configMaxSteps.value);
+  });
+
+  configProvider.addEventListener('change', () => {
+    const preset = PROVIDER_PRESETS[configProvider.value];
+    if (preset && configProvider.value !== 'Custom') {
+      configUrl.value = preset.url;
+      configModel.value = preset.model;
+    }
+  });
+
+  btnApply.addEventListener('click', async () => {
+    const lowPower = Boolean(configLowPower?.checked);
+    const maxSteps = Math.min(60, Math.max(10, Math.round(Number(configMaxSteps?.value) || 25)));
+    await saveConfig({
+      provider: configProvider.value,
+      url: configUrl.value.trim(),
+      apiKey: configKey.value.trim(),
+      model: configModel.value.trim(),
+      maxSteps,
+      theme: configTheme.value,
+      redactSecrets: configRedact.checked,
+      skipBootAnimation: configSkipBoot.checked,
+      lowPowerMode: lowPower,
+    });
+    setLowPowerMode(lowPower);
+    configModal.classList.add('hidden');
+    refreshTitlebarTelemetry();
+    if (hasWelcomeDeck()) {
+      renderWelcomeDeck();
+    } else {
+      appendSystemMessage(`[SYS] 模型与系统配置已加密保存（单轮最大步数：${maxSteps} 步）。`);
+    }
+  });
+
+  // ── Drag & Drop Files (Main Process Safe Parsing + Redaction + Full UI Stream) ──
+  const dragOverlay = document.getElementById('drag-overlay');
+  document.addEventListener('dragover', (e) => {
     e.preventDefault();
-    var startX = e.clientX;
-    var startW = leftSidebar.offsetWidth;
+    dragOverlay.classList.remove('hidden');
+  });
+  dragOverlay.addEventListener('dragleave', () => dragOverlay.classList.add('hidden'));
+  document.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragOverlay.classList.add('hidden');
+
+    const files = Array.from(e.dataTransfer?.files || []);
+    const paths = [];
+    for (const file of files) {
+      const filePath = window.prtsAPI?.getPathForFile?.(file) || '';
+      if (!filePath) {
+        appendSystemMessage(`[SYS] 无法获取文件本地路径：${file.name}`);
+      } else {
+        paths.push(filePath);
+      }
+    }
+    await analyzeLocalFilePaths(paths);
+  });
+
+  // ── Horizontal Sidebar Resizer ─────────────────────────────
+  const hResizer = document.querySelector('.resizer-horizontal');
+  hResizer?.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = leftSidebar.offsetWidth;
     hResizer.classList.add('active');
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
-    function onMouseMove(me) {
-      var newW = startW + me.clientX - startX;
-      if (newW > 150 && newW < window.innerWidth * 0.4) {
-        leftSidebar.style.width = newW + 'px';
+    const onMove = (me) => {
+      const newW = startW + me.clientX - startX;
+      if (newW > 180 && newW < window.innerWidth * 0.38) {
+        leftSidebar.style.width = `${newW}px`;
       }
-    }
-    function onMouseUp() {
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
+    };
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
       hResizer.classList.remove('active');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-    }
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
   });
 
-  // ── Drag & Drop ─────────────────────────────────────
-  var dragOverlay = document.getElementById('drag-overlay');
-  var fileList = document.getElementById('file-list');
+  // ── Window Controls & Stateful Auto-Updater ────────────────
+  if (window.prtsAPI) {
+    document.getElementById('btn-min')?.addEventListener('click', () => window.prtsAPI.minimize());
+    document.getElementById('btn-max')?.addEventListener('click', () => window.prtsAPI.toggleMaximize());
+    document.getElementById('btn-close')?.addEventListener('click', () => window.prtsAPI.close());
 
-  document.addEventListener('dragover', function (e) {
-    e.preventDefault();
-    dragOverlay.classList.remove('hidden');
-  });
-  dragOverlay.addEventListener('dragleave', function () {
-    dragOverlay.classList.add('hidden');
-  });
-  document.addEventListener('drop', function (e) {
-    e.preventDefault();
-    dragOverlay.classList.add('hidden');
-    var files = e.dataTransfer.files;
-    for (var fi = 0; fi < files.length; fi++) {
-      (async function (file) {
-        if (file.size === 0 && !file.path) {
-          appendMessage('ai', '[SYS] 文件为空或受系统保护，已跳过: ' + file.name);
-          return;
-        }
-        if (file.size > 1024 * 1024) {
-          appendMessage('ai', '[SYS] 文件过大 (>1MB)，已跳过: ' + file.name);
-          return;
-        }
-
-        var fileItem = document.createElement('div');
-        fileItem.className = 'file-item';
-        fileItem.textContent = file.name;
-        fileItem.style.color = 'var(--amber)';
-        fileList.appendChild(fileItem);
-
-        appendMessage('ai', '[SYS.MSG] 正在解析文件: ' + file.name + '...');
-
-        // ── .docx handling ──
-        var isDocx = /\.docx$/i.test(file.name);
-        var isDoc = /\.doc$/i.test(file.name) && !isDocx;
-        if (isDoc) {
-          fileItem.style.color = '#ff4d4d';
-          appendMessage('ai', '[SYS] 暂不支持旧版 .doc 或加密文档，请转换为 .docx 后重试。');
-          return;
-        }
-
-        if (isDocx && mammoth && file.path) {
-          appendMessage('ai', '[SYS.MSG] 正在解码 Office 文档: ' + file.name + '...');
-          try {
-            var fs = _require('fs');
-            var buf = fs.readFileSync(file.path);
-            var docxResult = await mammoth.extractRawText({ buffer: buf });
-            fileItem.style.color = '#2ecc71';
-            appendMessage('ai', '[SYS.MSG] 解析成功，正在同步至审计内核...');
-            var prompt = '[SYSTEM_ACTION: FILE_UPLOAD]\n文件名: ' + file.name + '\n文件内容如下:\n---\n' + docxResult.value.slice(0, 8000) + '\n---\n请分析此文件的内容并告知我。';
-            sendMessage(prompt, function () {});
-          } catch (docxErr) {
-            fileItem.style.color = '#ff4d4d';
-            appendMessage('ai', '[SYS] Word 文档解析失败: ' + (docxErr.message || '未知错误'));
-          }
-          return;
-        }
-
-        var filePath = file.path;
-        var content = null;
-
-        // Electron: use Node fs for real path access
-        if (filePath) {
-          try {
-            var fs = _require('fs');
-            content = fs.readFileSync(filePath, 'utf8');
-          } catch (fsErr) {
-            // fall through to FileReader
-          }
-        }
-
-        if (content !== null) {
-          fileItem.style.color = '#2ecc71';
-          appendMessage('ai', '[SYS.MSG] 文件读取成功: ' + file.name + ' (' + (content.length / 1024).toFixed(2) + ' KB)');
-          var prompt = '[SYSTEM_ACTION: FILE_UPLOAD]\n文件名: ' + file.name + '\n文件内容如下:\n---\n' + content.slice(0, 8000) + '\n---\n请分析此文件的内容并告知我。';
-          sendMessage(prompt, function () {});
-          return;
-        }
-
-        // Fallback: FileReader
-        var reader = new FileReader();
-        reader.onload = function (ev) {
-          var text = ev.target.result;
-          if (text && text.length > 0) {
-            fileItem.style.color = '#2ecc71';
-            appendMessage('ai', '[SYS.MSG] 文件读取成功: ' + file.name + ' (' + (text.length / 1024).toFixed(2) + ' KB)');
-            var prompt2 = '[SYSTEM_ACTION: FILE_UPLOAD]\n文件名: ' + file.name + '\n文件内容如下:\n---\n' + text.slice(0, 8000) + '\n---\n请分析此文件的内容并告知我。';
-            sendMessage(prompt2, function () {});
-          } else {
-            fileItem.style.color = '#ff4d4d';
-            appendMessage('ai', '[SYS] 文件读取失败（空内容）: ' + file.name);
-          }
-        };
-        reader.onerror = function () {
-          fileItem.style.color = '#ff4d4d';
-          appendMessage('ai', '[SYS] 文件读取失败: ' + file.name);
-        };
-        reader.readAsText(file);
-      })(files[fi]);
-    }
-  });
-
-  // ── Resizer handle ──────────────────────────────────
-  var resizer = document.querySelector('.resizer-handle');
-  var cmdLine = document.getElementById('command-line');
-
-  resizer.addEventListener('mousedown', function (e) {
-    e.preventDefault();
-    var startY = e.clientY;
-    var startHeight = cmdLine.offsetHeight;
-    resizer.classList.add('active');
-    chatHistory.style.pointerEvents = 'none';
-    document.body.style.cursor = 'ns-resize';
-    document.body.style.userSelect = 'none';
-
-    function onMouseMove(moveEvent) {
-      var deltaY = startY - moveEvent.clientY;
-      var newHeight = startHeight + deltaY;
-      if (newHeight > 60 && newHeight < window.innerHeight * 0.7) {
-        cmdLine.style.height = newHeight + 'px';
+    btnUpdate?.addEventListener('click', async () => {
+      if (updateState === 'ready') {
+        window.prtsAPI.quitAndInstall();
+        return;
       }
-    }
-
-    function onMouseUp() {
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      resizer.classList.remove('active');
-      chatHistory.style.pointerEvents = '';
-      document.body.style.cursor = 'default';
-      document.body.style.userSelect = '';
-    }
-
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-  });
-
-  // ── Window controls ─────────────────────────────────
-  var ipcRenderer;
-  try { ipcRenderer = _require('electron').ipcRenderer; } catch (e) { ipcRenderer = null; }
-  if (ipcRenderer) {
-    document.getElementById('btn-min').addEventListener('click', function () { ipcRenderer.send('window-min'); });
-    document.getElementById('btn-max').addEventListener('click', function () { ipcRenderer.send('window-max'); });
-    document.getElementById('btn-close').addEventListener('click', function () { ipcRenderer.send('window-close'); });
-
-    // ── Auto-updater ──────────────────────────────
-    btnUpdate.addEventListener('click', async function () {
-      appendMessage('ai', '[SYS] 正在检查更新...');
-      var result = await ipcRenderer.invoke('check-for-update');
-      if (result && result.status === 'dev-mode') {
-        appendMessage('ai', '[SYS] 开发模式，跳过更新检查。');
-      } else if (result && result.status === 'error') {
-        appendMessage('ai', '[SYS] 更新检查失败: ' + result.message);
+      if (updateState === 'checking' || updateState === 'downloading') return;
+      updateState = 'checking';
+      appendSystemMessage('[SYS] 正在检查 GitHub Releases 更新...');
+      const result = await window.prtsAPI.checkForUpdate();
+      if (result?.status === 'dev-mode') {
+        updateState = 'idle';
+        appendSystemMessage('[SYS] 开发模式，跳过更新检查。');
+      } else if (result?.status === 'error') {
+        updateState = 'idle';
+        appendSystemMessage(`[SYS] 更新检查失败：${result.message}`);
       }
     });
 
-    ipcRenderer.on('update-status', function (_event, data) {
+    window.prtsAPI.onUpdateStatus((data) => {
       if (data.status === 'available') {
-        appendMessage('ai', '[SYS] 发现新版本 v' + data.version + '，正在下载...');
-        ipcRenderer.send('start-download');
+        updateState = 'downloading';
+        appendSystemMessage(`[SYS] 发现新版本 v${data.version}，正在下载...`);
+        window.prtsAPI.startDownload();
+      } else if (data.status === 'downloading') {
+        if (btnUpdate) btnUpdate.textContent = `下载中 ${data.percent || 0}%`;
       } else if (data.status === 'downloaded') {
-        appendMessage('ai', '[SYS] 更新已下载完成 (v' + data.version + ')。点击 [UPDATE] 立即重启安装。');
-        btnUpdate.textContent = '[RESTART]';
-        btnUpdate.addEventListener('click', function handler() {
-          btnUpdate.removeEventListener('click', handler);
-          ipcRenderer.send('quit-and-install');
-        });
+        updateState = 'ready';
+        appendSystemMessage(`[SYS] 更新已下载完成 (v${data.version})，点击「重启安装更新」立即生效。`);
+        if (btnUpdate) btnUpdate.textContent = '重启安装更新';
       } else if (data.status === 'up-to-date') {
-        appendMessage('ai', '[SYS] 已是最新版本。');
+        updateState = 'idle';
+        appendSystemMessage('[SYS] 当前已是最新版本。');
       } else if (data.status === 'error') {
-        appendMessage('ai', '[SYS] 更新检查失败: ' + data.message);
+        updateState = 'idle';
+        appendSystemMessage(`[SYS] 更新异常：${data.message}`);
       }
     });
   }
 
-  // Kick off
-  setTimeout(function () {
-    transition(STATES.BOOTING);
-    startBootSequence();
-  }, 300);
+  // Kick off 2.3s GPU-composited Seam boot ONLY after Electron confirms window is physically shown on screen
+  const beginBoot = () => {
+    if (!is(STATES.IDLE)) return;
+    if (cfg.skipBootAnimation) {
+      skipBootSequence();
+    } else {
+      transition(STATES.BOOTING);
+      startBootSequence();
+    }
+  };
+
+  if (window.prtsAPI?.isWindowShown && window.prtsAPI?.onWindowShown) {
+    const alreadyShown = await window.prtsAPI.isWindowShown().catch(() => true);
+    if (alreadyShown) {
+      requestAnimationFrame(() => beginBoot());
+    } else {
+      let unsub = () => {};
+      const fallbackTimer = setTimeout(() => {
+        unsub();
+        beginBoot();
+      }, 1500);
+      unsub = window.prtsAPI.onWindowShown(() => {
+        clearTimeout(fallbackTimer);
+        unsub();
+        requestAnimationFrame(() => beginBoot());
+      });
+    }
+  } else {
+    beginBoot();
+  }
 }
 
 init();

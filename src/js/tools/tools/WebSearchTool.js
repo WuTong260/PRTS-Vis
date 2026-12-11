@@ -37,7 +37,7 @@ export const WebSearchTool = {
   isConcurrencySafe: () => true,
   isDestructive: () => false,
 
-  async call(args, options = {}) {
+  async call(args, _options = {}) {
     const { query, allowed_domains, blocked_domains } = args;
 
     if (!query || query.trim().length < 2) {

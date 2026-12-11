@@ -3,6 +3,7 @@
  * @module tools/tools/QueryLocalCveTool
  */
 
+import semver from 'semver';
 import { LOCAL_CVE_DB } from '../../cveDatabase.js';
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
 
@@ -24,12 +25,32 @@ const SCHEMA = {
   required: ['software_name'],
 };
 
+function normalizeVersionRange(range) {
+  if (!range || range === 'any' || range === '*') return '*';
+  // Convert "A to B" -> ">=A <=B", "5.7.x, 8.0.x" -> "5.7.x || 8.0.x"
+  let r = range.trim();
+  if (r.includes(',')) {
+    return r.split(',').map(part => normalizeVersionRange(part)).join(' || ');
+  }
+  const toMatch = r.match(/^([^\s]+)\s+to\s+([^\s]+)$/i);
+  if (toMatch) {
+    const low = semver.coerce(toMatch[1], { includePrerelease: true }) || toMatch[1];
+    const high = semver.coerce(toMatch[2], { includePrerelease: true }) || toMatch[2];
+    return `>=${low} <=${high}`;
+  }
+  const dashMatch = r.match(/^([^\s]+)\s+-\s+([^\s]+)$/);
+  if (dashMatch) {
+    return `${dashMatch[1]} - ${dashMatch[2]}`;
+  }
+  return r;
+}
+
 /**
  * @type {Object}
  */
 export const QueryLocalCveTool = {
   name: 'query_local_cve',
-  description: 'Query local offline vulnerability database. Returns matched CVE list when user asks about software security vulnerabilities.',
+  description: 'Query local offline vulnerability database with SemVer range matching. Returns matched CVE list when user asks about software security vulnerabilities.',
   inputSchema: SCHEMA,
   category: 'cve',
   timeout: 3000,
@@ -60,96 +81,81 @@ export const QueryLocalCveTool = {
     return { valid: errors.length === 0, errors, data: errors.length === 0 ? input : null };
   },
 
-  async call(args, options = {}) {
+  async call(args) {
     const softwareName = (args.software_name || '').toLowerCase().trim();
-    const version = args.version || 'unknown';
+    const version = (args.version || 'unknown').trim();
 
-    console.log('[CVE.TOOL] Local lookup:', softwareName, version);
+    let matchedKey = null;
+    let source = 'local';
 
-    // Exact match first
     if (LOCAL_CVE_DB[softwareName]) {
-      const matches = LOCAL_CVE_DB[softwareName];
+      matchedKey = softwareName;
+    } else {
+      const keys = Object.keys(LOCAL_CVE_DB);
+      for (const key of keys) {
+        if (key.includes(softwareName) || softwareName.includes(key)) {
+          matchedKey = key;
+          source = 'local_fuzzy';
+          break;
+        }
+      }
+    }
 
-      // Check version range if specified
-      const relevantMatches = version !== 'unknown'
-        ? matches.filter(m => this._versionMatches(version, m.version_range))
-        : matches;
-
+    if (!matchedKey) {
       return {
+        status: 'not_found',
         software: softwareName,
         version,
-        matches: relevantMatches.length > 0 ? relevantMatches : matches,
-        matchCount: relevantMatches.length > 0 ? relevantMatches.length : matches.length,
-        totalInDb: matches.length,
-        source: 'local',
+        matches: [],
+        matchCount: 0,
+        message: `No entries for "${softwareName}" in local database. Consider fetch_online_cve for live intelligence.`,
+        source,
         queryTime: Date.now(),
       };
     }
 
-    // Fuzzy match
-    const keys = Object.keys(LOCAL_CVE_DB);
-    for (const key of keys) {
-      if (key.includes(softwareName) || softwareName.includes(key)) {
-        const matches = LOCAL_CVE_DB[key];
-        return {
-          software: key,
-          originalQuery: softwareName,
-          version,
-          matches,
-          matchCount: matches.length,
-          source: 'local_fuzzy',
-          queryTime: Date.now(),
-          note: `Matched by fuzzy search: "${key}"`,
-        };
-      }
+    const allEntries = LOCAL_CVE_DB[matchedKey];
+    const hasExplicitVersion = version && version.toLowerCase() !== 'unknown';
+    const relevantMatches = hasExplicitVersion
+      ? allEntries.filter(m => this._versionMatches(version, m.version_range))
+      : allEntries;
+
+    if (hasExplicitVersion && relevantMatches.length === 0) {
+      return {
+        status: 'not_affected',
+        software: matchedKey,
+        version,
+        matches: [],
+        matchCount: 0,
+        totalInDb: allEntries.length,
+        message: `Version ${version} of ${matchedKey} did not match any affected version range in the local database.`,
+        source,
+        queryTime: Date.now(),
+      };
     }
 
     return {
-      status: 'safe',
-      software: softwareName,
+      status: 'vulnerable',
+      software: matchedKey,
+      ...(source === 'local_fuzzy' ? { originalQuery: softwareName } : {}),
       version,
-      message: `No known high-risk vulnerabilities found for ${softwareName} in local database`,
-      source: 'local',
+      matches: relevantMatches,
+      matchCount: relevantMatches.length,
+      totalInDb: allEntries.length,
+      source,
       queryTime: Date.now(),
     };
   },
 
   _versionMatches(version, range) {
     if (!range || range === 'any' || range === '*') return true;
+    const coerced = semver.coerce(version, { includePrerelease: true });
+    if (!coerced) return false;
 
-    // Simple version comparison for common cases
-    if (range.startsWith('<=')) {
-      const target = range.slice(2).trim();
-      return this._compareVersions(version, target) <= 0;
-    }
-    if (range.startsWith('<')) {
-      const target = range.slice(1).trim();
-      return this._compareVersions(version, target) < 0;
-    }
-    if (range.startsWith('>=')) {
-      const target = range.slice(2).trim();
-      return this._compareVersions(version, target) >= 0;
-    }
+    const normalizedRange = normalizeVersionRange(range);
+    const validRange = semver.validRange(normalizedRange, { includePrerelease: true });
+    if (!validRange) return false;
 
-    // Handle range like "2.0-beta9 to 2.14.1"
-    const match = range.match(/([\d.]+)\s+to\s+([\d.]+)/);
-    if (match) {
-      const [, low, high] = match;
-      return this._compareVersions(version, low) >= 0 && this._compareVersions(version, high) <= 0;
-    }
-
-    return true;
-  },
-
-  _compareVersions(v1, v2) {
-    const parts1 = v1.split('.').map(p => parseInt(p, 10) || 0);
-    const parts2 = v2.split('.').map(p => parseInt(p, 10) || 0);
-
-    for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
-      const p1 = parts1[i] || 0;
-      const p2 = parts2[i] || 0;
-      if (p1 !== p2) return p1 - p2;
-    }
-    return 0;
+    return semver.satisfies(coerced, validRange, { includePrerelease: true });
   },
 };

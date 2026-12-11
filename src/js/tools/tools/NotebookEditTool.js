@@ -4,15 +4,10 @@
  */
 
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { expandPath, validatePathSecurity } from '../utils/pathSecurity.js';
+import { expandPath, validatePathSecurityAsync } from '../utils/pathSecurity.js';
 import fs from 'node:fs/promises';
-
-/**
- * Parse cell ID from string
- */
-function parseCellId(cellId) {
-  return cellId || null;
-}
+import path from 'node:path';
+import crypto from 'node:crypto';
 
 /**
  * Generate a unique cell ID
@@ -38,7 +33,8 @@ async function readNotebook(filePath) {
  * Write notebook with atomic write
  */
 async function writeNotebook(filePath, notebook) {
-  const tempPath = filePath + '.nb edit.tmp.' + Date.now();
+  const dir = path.dirname(filePath);
+  const tempPath = path.join(dir, `.prts.nb.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
   try {
     await fs.writeFile(tempPath, JSON.stringify(notebook, null, 2), 'utf-8');
     await fs.rename(tempPath, filePath);
@@ -87,6 +83,7 @@ export const NotebookEditTool = {
   isReadOnly: () => false,
   isConcurrencySafe: () => false,
   isDestructive: () => false,
+  isSystemModification: () => true,
   getResourceId: (args) => 'notebook:' + args.notebook_path,
 
   async call(args, options = {}) {
@@ -107,10 +104,15 @@ export const NotebookEditTool = {
       };
     }
 
+    const workspaceRoot = options.context?.workspaceRoot || cwd;
     const filePath = expandPath(notebook_path, cwd);
 
     // Security check
-    const securityCheck = validatePathSecurity(filePath);
+    const securityCheck = await validatePathSecurityAsync(notebook_path, {
+      baseDir: cwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+    });
     if (!securityCheck.valid) {
       return { success: false, error: securityCheck.error };
     }
@@ -127,7 +129,6 @@ export const NotebookEditTool = {
       return { success: false, error: 'Invalid notebook format' };
     }
 
-    const originalFile = JSON.stringify(notebook);
     let updatedCellId = cell_id || null;
     let resultCell = null;
 

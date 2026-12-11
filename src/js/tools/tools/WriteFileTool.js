@@ -4,9 +4,11 @@
  */
 
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { expandPath, validatePathSecurity, isDangerousPath } from '../utils/pathSecurity.js';
+import { expandPath, validatePathSecurityAsync, isDangerousPath } from '../utils/pathSecurity.js';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 export const WriteFileTool = {
   name: 'write_file',
@@ -23,9 +25,10 @@ export const WriteFileTool = {
   timeout: 30000,
   isReadOnly: () => false,
   isConcurrencySafe: () => false,
+  isSystemModification: () => true,
   isDestructive: (args) => {
     try {
-      return fs.existsSync(args.path);
+      return Boolean(args?.path && existsSync(args.path));
     } catch {
       return false;
     }
@@ -34,25 +37,34 @@ export const WriteFileTool = {
 
   async call(args, options = {}) {
     const cwd = options.context?.cwd || process.cwd();
+    const workspaceRoot = options.context?.workspaceRoot || cwd;
     const filePath = expandPath(args.path, cwd);
 
-    const securityCheck = validatePathSecurity(filePath, { allowDangerous: false });
+    const securityCheck = await validatePathSecurityAsync(args.path, {
+      baseDir: cwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+      allowDangerous: false,
+    });
     if (!securityCheck.valid) throw new Error(securityCheck.error);
 
     if (isDangerousPath(filePath)) {
       throw new Error('Access denied: cannot write to dangerous path');
     }
 
-    // Ensure parent directory exists
     const dir = path.dirname(filePath);
-    try {
-      await fs.mkdir(dir, { recursive: true });
-    } catch {}
+    await fs.mkdir(dir, { recursive: true });
 
-    // Atomic write: write to temp file then rename
-    const tempPath = filePath + '.tmp.' + Date.now();
-    await fs.writeFile(tempPath, args.content, 'utf-8');
-    await fs.rename(tempPath, filePath);
+    // Atomic write with random hidden temp filename and cleanup on failure
+    const tempName = `.prts.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const tempPath = path.join(dir, tempName);
+    try {
+      await fs.writeFile(tempPath, args.content, 'utf-8');
+      await fs.rename(tempPath, filePath);
+    } catch (e) {
+      try { await fs.unlink(tempPath); } catch {}
+      throw e;
+    }
 
     const stats = await fs.stat(filePath);
     return { path: filePath, bytes: stats.size };

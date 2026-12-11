@@ -1,149 +1,205 @@
 #!/usr/bin/env node
 
 /**
- * PRTS-CLI - Command-line interface for PRTS-Vis
+ * PRTS-CLI - Tactical ANSI Command-line Client for PRTS-Vis
+ * Features:
+ *  - Auto-spawns background cliServer daemon if not already running
+ *  - Authenticated handshake via ~/.prts-vis/cli.token
+ *  - Interactive tool confirmation banner ([y/N/a])
+ *  - Tactical ANSI styling with automatic NO_COLOR / non-TTY fallback
+ *  - ESC interrupt + clean line-buffered streaming
  * @module bin/prts-cli
  */
 
 import net from 'node:net';
 import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { argv, cwd, stdout, stdin, exit } from 'node:process';
-import { writeFileSync } from 'node:fs';
 
-// Platform-specific socket path
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PRTS_DIR = path.join(os.homedir(), '.prts-vis');
+const TOKEN_FILE = path.join(PRTS_DIR, 'cli.token');
 const SOCKET_PATH = process.platform === 'win32'
   ? '\\\\.\\pipe\\prts-cli'
-  : '/tmp/prts-cli.sock';
+  : path.join(PRTS_DIR, 'prts-cli.sock');
 
-// Parse CLI arguments
-const args = argv.slice(2);
-const isInteractive = args.length === 0;
-const userCommand = args.join(' ') || 'Hello, PRTS-Vis!';
+const USE_COLOR = Boolean(stdout.isTTY) && !process.env.NO_COLOR;
+const c = {
+  reset: USE_COLOR ? '\x1b[0m' : '',
+  bold: USE_COLOR ? '\x1b[1m' : '',
+  dim: USE_COLOR ? '\x1b[2m' : '',
+  cyan: USE_COLOR ? '\x1b[36m' : '',
+  brightCyan: USE_COLOR ? '\x1b[96m' : '',
+  amber: USE_COLOR ? '\x1b[33m' : '',
+  red: USE_COLOR ? '\x1b[91m' : '',
+  bgRed: USE_COLOR ? '\x1b[41m\x1b[97m' : '',
+  green: USE_COLOR ? '\x1b[32m' : '',
+  gray: USE_COLOR ? '\x1b[90m' : '',
+};
 
-let sessionId = null;
+const cliArgs = argv.slice(2);
+const isInteractive = cliArgs.length === 0;
+const singleCommand = cliArgs.join(' ');
+
 let socket = null;
-let rlSocket = null;
 let rlStdin = null;
-let pendingCommand = null;
-let responseBuffer = '';
-let isWaitingForResponse = false;
-let spinInterval = null;
-let spinIndex = 0;
-const SPIN_CHARS = ['|', '/', '-', '\\'];
-let rawModeEnabled = false;
-let pendingChunk = '';  // Buffer for incoming chunks
-const LINE_BUFFER_MAX = 100;  // Flush after this many chars without newline
+let isWaiting = false;
+let awaitingConfirm = false;
+let spinTimer = null;
+let spinIdx = 0;
+const SPIN_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/**
- * Get terminal size
- * @returns {{cols: number, rows: number}}
- */
-function getTerminalSize() {
-  return { cols: 80, rows: 24 };
+function readAuthToken() {
+  try {
+    return fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+  } catch {
+    return '';
+  }
 }
 
-/**
- * Connect to CLI server
- */
-function connect() {
+function startSpinner(label = 'PROCESSING') {
+  if (!stdout.isTTY || spinTimer) return;
+  isWaiting = true;
+  spinIdx = 0;
+  spinTimer = setInterval(() => {
+    const frame = SPIN_FRAMES[spinIdx++ % SPIN_FRAMES.length];
+    stdout.write(`\r${c.cyan}[PRTS]${c.reset} ${c.amber}${frame}${c.reset} ${c.dim}${label}...${c.reset}  `);
+  }, 90);
+}
+
+function stopSpinner() {
+  if (!spinTimer) return;
+  clearInterval(spinTimer);
+  spinTimer = null;
+  if (stdout.isTTY) {
+    stdout.write('\r\x1b[2K');
+  }
+}
+
+function formatTacticalText(chunk) {
+  if (!USE_COLOR) return chunk;
+  return chunk
+    .replace(/\[THREAT\]/g, `${c.bgRed} THREAT ${c.reset}${c.red}`)
+    .replace(/\b(CRITICAL)\b/g, `${c.bgRed} $1 ${c.reset}`)
+    .replace(/\b(HIGH)\b/g, `${c.red}${c.bold}$1${c.reset}`)
+    .replace(/\b(MEDIUM)\b/g, `${c.amber}${c.bold}$1${c.reset}`)
+    .replace(/\[DATA_SOURCE: ONLINE\]/g, `${c.brightCyan}[DATA_SOURCE: ONLINE]${c.reset}`);
+}
+
+function tryConnectOnce() {
   return new Promise((resolve, reject) => {
-    socket = net.connect(SOCKET_PATH, () => {
-      resolve();
-    });
-
-    socket.on('error', (err) => {
-      console.error('[PRTS-CLI] Connection error:', err.message);
+    const s = net.connect(SOCKET_PATH, () => resolve(s));
+    s.once('error', (err) => {
+      s.destroy();
       reject(err);
-    });
-
-    socket.on('close', () => {
-      // Silent on close
-    });
-
-    rlSocket = readline.createInterface({
-      input: socket,
-      crlfDelay: Infinity,
-    });
-
-    rlSocket.on('line', (line) => {
-      if (!line.trim()) return;
-
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch (e) {
-        console.error('[PRTS-CLI] Invalid JSON from server:', line);
-        return;
-      }
-
-      handleServerMessage(msg);
     });
   });
 }
 
-/**
- * Start spinning cursor animation
- */
-function startSpinner() {
-  if (spinInterval) return;
-  isWaitingForResponse = true;
-  spinIndex = 0;
-  spinInterval = setInterval(() => {
-    process.stdout.write(`\r[WAIT] ${SPIN_CHARS[spinIndex % 4]} `);
-    spinIndex++;
-  }, 100);
+async function connectOrAutoStart() {
+  try {
+    return await tryConnectOnce();
+  } catch {
+    // Auto-spawn detached background cliServer daemon
+    const serverScript = path.resolve(__dirname, '..', 'src', 'main', 'cliServer.js');
+    const child = spawn(process.execPath, [serverScript], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        return await tryConnectOnce();
+      } catch {}
+    }
+    throw new Error('Unable to connect to PRTS CLI daemon after auto-start');
+  }
 }
 
-/**
- * Stop spinning cursor and clear the line
- */
-function stopSpinner() {
-  if (!spinInterval) return;
-  clearInterval(spinInterval);
-  spinInterval = null;
-  isWaitingForResponse = false;
-  // Clear the spinner line with spaces
-  process.stdout.write('\r        \r');
+function handleConfirmRequest(msg) {
+  stopSpinner();
+  awaitingConfirm = true;
+  stdout.write(`\n${c.amber}┌─ [AUTHORIZATION REQUIRED] ───────────────────────────${c.reset}\n`);
+  stdout.write(`${c.amber}│${c.reset} Tool : ${c.bold}${c.brightCyan}${msg.toolName}${c.reset}\n`);
+  stdout.write(`${c.amber}│${c.reset} Args : ${c.dim}${JSON.stringify(msg.args)}${c.reset}\n`);
+  if (Array.isArray(msg.warnings) && msg.warnings.length > 0) {
+    stdout.write(`${c.amber}│${c.reset} Risk : ${c.red}${msg.warnings.join(' | ')}${c.reset}\n`);
+  }
+  stdout.write(`${c.amber}└─ Allow execution? [y=once / a=session / N=deny]: ${c.reset}`);
+
+  const responder = (answer) => {
+    awaitingConfirm = false;
+    const norm = String(answer || '').trim().toLowerCase();
+    const approved = norm === 'y' || norm === 'yes' || norm === 'a' || norm === 'all';
+    const scope = norm === 'a' || norm === 'all' ? 'session' : 'once';
+    socket.write(JSON.stringify({ type: 'confirm_response', requestId: msg.requestId, approved, scope }) + '\n');
+    if (approved) startSpinner(`EXEC ${msg.toolName}`);
+  };
+
+  if (rlStdin) {
+    rlStdin.question('', responder);
+  } else {
+    const tmpRl = readline.createInterface({ input: stdin, output: stdout });
+    tmpRl.question('', (ans) => {
+      tmpRl.close();
+      responder(ans);
+    });
+  }
 }
 
-/**
- * Handle incoming messages from server
- * @param {Object} msg
- */
+function handleServerEvent(evt) {
+  if (!evt) return;
+  if (evt.type === 'tool_start') {
+    stopSpinner();
+    stdout.write(`${c.gray}[TOOL] ▶ ${c.cyan}${evt.name}${c.reset}\n`);
+    startSpinner(`TOOL ${evt.name}`);
+  } else if (evt.type === 'tool_result') {
+    stopSpinner();
+    const badge = evt.success
+      ? `${c.green}OK${c.reset}`
+      : (evt.denied ? `${c.amber}DENIED${c.reset}` : `${c.red}ERR${c.reset}`);
+    stdout.write(`${c.gray}[TOOL] ■ ${c.cyan}${evt.name}${c.reset} [${badge}] ${c.dim}${evt.durationMs || 0}ms${c.reset}\n`);
+    startSpinner('SYNTHESIZING');
+  } else if (evt.type === 'status' || evt.type === 'compaction') {
+    stopSpinner();
+    stdout.write(`${c.dim}${evt.message}${c.reset}\n`);
+  }
+}
+
 function handleServerMessage(msg) {
   switch (msg.type) {
     case 'init_ack':
-      sessionId = msg.sessionId;
+      if (!isInteractive) {
+        sendExecute(singleCommand);
+      } else {
+        promptUser();
+      }
+      break;
+
+    case 'confirm_request':
+      handleConfirmRequest(msg);
+      break;
+
+    case 'event':
+      handleServerEvent(msg.event);
       break;
 
     case 'chunk':
-      // Buffer chunks and output line-by-line with spinner awareness
-      pendingChunk += msg.data;
-      // Find last newline to flush complete lines
-      const lastNewline = pendingChunk.lastIndexOf('\n');
-      if (lastNewline !== -1) {
-        const complete = pendingChunk.substring(0, lastNewline + 1);
-        pendingChunk = pendingChunk.substring(lastNewline + 1);
-        // Flush complete lines
-        stopSpinner();
-        stdout.write(complete);
-      }
-      // If buffer is getting long without newline, flush it anyway
-      if (pendingChunk.length > LINE_BUFFER_MAX) {
-        stopSpinner();
-        stdout.write(pendingChunk);
-        pendingChunk = '';
-      }
-      isWaitingForResponse = false;
+      stopSpinner();
+      isWaiting = false;
+      stdout.write(formatTacticalText(msg.data));
       break;
 
     case 'done':
-      // Flush any remaining buffered content
-      if (pendingChunk.length > 0) {
-        stopSpinner();
-        stdout.write(pendingChunk);
-        pendingChunk = '';
-      }
+      stopSpinner();
+      isWaiting = false;
       stdout.write('\n');
       if (isInteractive && rlStdin) {
         promptUser();
@@ -154,210 +210,96 @@ function handleServerMessage(msg) {
       break;
 
     case 'error':
-      if (pendingChunk.length > 0) {
-        stdout.write(pendingChunk);
-        pendingChunk = '';
-      }
-      console.error('[PRTS-CLI] Server error:', msg.message);
-      if (isInteractive && rlStdin) {
-        promptUser();
-      } else {
-        socket.end();
-        exit(1);
-      }
+      stopSpinner();
+      isWaiting = false;
+      console.error(`${c.red}[PRTS-ERR] ${msg.message}${c.reset}`);
+      if (isInteractive && rlStdin) promptUser();
+      else { socket.end(); exit(1); }
       break;
 
     case 'interrupted':
-      if (pendingChunk.length > 0) {
-        stdout.write(pendingChunk);
-        pendingChunk = '';
-      }
-      console.error('[PRTS-CLI] Interrupted');
-      if (isInteractive && rlStdin) {
-        promptUser();
-      } else {
-        socket.end();
-        exit(130);
-      }
-      break;
-
-    case 'heartbeat_ack':
+      stopSpinner();
+      isWaiting = false;
+      stdout.write(`\n${c.amber}[ABORT] Interrupted.${c.reset}\n`);
+      if (isInteractive && rlStdin) promptUser();
+      else { socket.end(); exit(130); }
       break;
 
     default:
-      // Unknown message type - silent ignore
+      break;
   }
 }
 
-/**
- * Initialize session
- */
-async function initializeSession() {
-  const initMsg = {
-    type: 'init',
-    cwd: cwd(),
-    terminalSize: getTerminalSize(),
-    sessionId: null,
-    clientVersion: '1.0.0',
-  };
-
-  socket.write(JSON.stringify(initMsg) + '\n');
-}
-
-/**
- * Send execute message
- * @param {string} text
- */
 function sendExecute(text) {
-  const execMsg = {
-    type: 'execute',
-    text: text,
-    cwd: cwd(),
-  };
-
-  startSpinner();
-  socket.write(JSON.stringify(execMsg) + '\n');
+  startSpinner('ANALYZING');
+  socket.write(JSON.stringify({ type: 'execute', text, cwd: cwd() }) + '\n');
 }
 
-/**
- * Prompt user for next command (interactive mode)
- */
 function promptUser() {
-  if (rlStdin) {
-    rlStdin.question('PRTS> ', (answer) => {
-      if (!answer || answer.trim() === 'exit' || answer.trim() === 'quit') {
-        socket.end();
-        exit(0);
-      }
-      if (answer.trim()) {
-        sendExecute(answer.trim());
-      } else {
-        promptUser();
-      }
-    });
-  }
-}
-
-/**
- * Setup signal handlers
- */
-function setupSignalHandlers() {
-  process.on('SIGINT', () => {
-    if (socket && socket.writable) {
-      socket.write(JSON.stringify({ type: 'interrupt' }) + '\n');
+  if (!rlStdin || awaitingConfirm) return;
+  rlStdin.question(`${c.cyan}PRTS${c.amber}>${c.reset} `, (answer) => {
+    const trimmed = (answer || '').trim();
+    if (trimmed === 'exit' || trimmed === 'quit') {
+      socket.end();
+      exit(0);
     }
-    exit(130);
-  });
-
-  process.on('SIGTERM', () => {
-    if (socket) socket.end();
-    exit(0);
+    if (trimmed === '/clear') {
+      socket.write(JSON.stringify({ type: 'clear' }) + '\n');
+      stdout.write(`${c.dim}[SYS] Session memory cleared.${c.reset}\n`);
+      promptUser();
+      return;
+    }
+    if (trimmed) sendExecute(trimmed);
+    else promptUser();
   });
 }
 
-/**
- * Enable raw mode for ESC key detection
- */
-async function enableRawMode() {
-  if (process.platform === 'win32') {
-    // Windows: use SetConsoleMode to enable raw input
-    try {
-      const { execSync } = await import('node:child_process');
-      execSync('powershell -Command "'
-        + 'Add-Type -AssemblyName System.Runtime.InteropServices;'
-        + '$h = GetConsoleWindow;'
-        + '$mode = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error();'
-        + '[System.Console]::OutputEncoding = [System.Text.Encoding]::UTF8'
-        + '"', { stdio: 'ignore' });
-    } catch {}
-    return false;
-  } else {
-    // Unix: use tcsetattr
-    const tty = await import('node:tty');
-    if (tty.isatty(stdin.fd)) {
-      tty.setRawMode(true);
-      return true;
-    }
-    return false;
-  }
-}
-
-/**
- * Setup ESC key interrupt listener
- */
-function setupInterruptListener() {
-  if (!process.stdin.isTTY) return;
-
-  // Use readline's existing key listener mechanism
-  if (rlStdin && rlStdin.input) {
-    rlStdin.input.on('keypress', (str, key) => {
-      // ESC key or Ctrl+C
-      if (key && key.name === 'escape') {
-        if (isWaitingForResponse && socket && socket.writable) {
-          stopSpinner();
-          socket.write(JSON.stringify({ type: 'interrupt' }) + '\n');
-          process.stdout.write('\r[ABORT] Interrupted!\n');
-        }
-      }
-      // Ctrl+C also triggers SIGINT which we already handle
-    });
-  }
-}
-
-/**
- * Main entry point
- */
 async function main() {
-  // Suppress stderr output in CLI mode (we only want stdout content)
-  // Keep stderr for critical errors only
-
   if (isInteractive) {
-    console.error('[PRTS-CLI] PRTS-Vis CLI v1.0.0 - Interactive mode');
-    console.error('[PRTS-CLI] Type "exit" to quit, ESC to interrupt');
-  } else {
-    console.error('[PRTS-CLI] PRTS-Vis CLI v1.0.0');
-    console.error('[PRTS-CLI] Command:', userCommand);
+    stdout.write(`${c.cyan}${c.bold}PRTS-Vis // TACTICAL CLI v1.3.0${c.reset} ${c.dim}(type "/clear" to reset, "exit" to quit, Ctrl+C to abort)${c.reset}\n`);
   }
 
   try {
-    await connect();
-    await initializeSession();
+    socket = await connectOrAutoStart();
+
+    const rlSocket = readline.createInterface({ input: socket, crlfDelay: Infinity });
+    rlSocket.on('line', (line) => {
+      if (!line.trim()) return;
+      try {
+        handleServerMessage(JSON.parse(line));
+      } catch {}
+    });
 
     if (isInteractive) {
-      // Interactive mode - read from stdin
-      rlStdin = readline.createInterface({
-        input: stdin,
-        output: stdout,
-        prompt: 'PRTS> ',
-        crlfDelay: Infinity,
-      });
-
+      rlStdin = readline.createInterface({ input: stdin, output: stdout, crlfDelay: Infinity });
       rlStdin.on('close', () => {
         if (socket) socket.end();
         exit(0);
       });
-
-      // Enable raw mode for ESC detection
-      if (process.stdin.isTTY) {
-        stdin.setRawMode && stdin.setRawMode(true);
-        rawModeEnabled = true;
-      }
-      // Resume stdin to enable keypress events
-      stdin.resume();
-      // Setup ESC key interrupt
-      setupInterruptListener();
-
-      promptUser();
-    } else {
-      // Single command mode
-      sendExecute(userCommand);
     }
+
+    process.on('SIGINT', () => {
+      if (isWaiting && socket && socket.writable) {
+        stopSpinner();
+        socket.write(JSON.stringify({ type: 'interrupt' }) + '\n');
+      } else {
+        if (socket) socket.end();
+        exit(130);
+      }
+    });
+
+    const token = readAuthToken();
+    socket.write(JSON.stringify({
+      type: 'init',
+      token,
+      cwd: cwd(),
+      terminalSize: { cols: stdout.columns || 80, rows: stdout.rows || 24 },
+      clientVersion: '1.3.0',
+    }) + '\n');
   } catch (err) {
-    console.error('[PRTS-CLI] Failed to connect:', err.message);
-    console.error('[PRTS-CLI] Is PRTS-Vis running? (Start with: prts --server)');
+    console.error(`${c.red}[PRTS-CLI] Failed to connect: ${err.message}${c.reset}`);
     exit(1);
   }
 }
 
-setupSignalHandlers();
 main();

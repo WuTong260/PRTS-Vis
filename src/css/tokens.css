@@ -1,0 +1,177 @@
+/* ============================================================
+   PRTS-Vis v1.4.0 DESIGN TOKENS (Restrained Matte Industrial)
+   90% Neutral Charcoal / 7% Hairlines / <=3% Desaturated Accent
+   ============================================================ */
+*, *::before, *::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+:root,
+[data-theme="rhodes-cyan"] {
+  --titlebar-height: 38px;
+  --fluid-font: clamp(13.5px, 0.35vw + 11px, 14.5px);
+  --fluid-line-height: 1.72;
+
+  /* 3-Tier Matte Charcoal Surfaces */
+  --black: #080A0E;
+  --bg-base: #0B0E14;
+  --bg-surface: #0F131A;
+  --bg-elevated: #151B24;
+  --bg-subtle: #11161F;
+  --bg-code: #090C11;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.075);
+
+  /* Neutral Hairline Borders */
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* Four-Step Text Hierarchy */
+  --white: #F3F6F9;
+  --text-primary: #E8ECEF;
+  --text-secondary: #94A3B8;
+  --text-muted: #647082;
+  --text-faint: #465060;
+  --dark: #11161D;
+  --gray: #647082;
+
+  /* Desaturated Accent & Semantic Palette */
+  --cyan: #22C8DC;
+  --cyan-dim: rgba(34, 200, 220, 0.12);
+  --cyan-border: rgba(34, 200, 220, 0.30);
+  --amber: #D99B38;
+  --amber-dim: rgba(217, 155, 56, 0.12);
+  --amber-border: rgba(217, 155, 56, 0.30);
+  --orange: #E06C4A;
+  --orange-dim: rgba(224, 108, 74, 0.13);
+  --red: #D9535F;
+  --red-dim: rgba(217, 83, 95, 0.12);
+  --red-border: rgba(217, 83, 95, 0.34);
+  --green: #34B37A;
+  --green-dim: rgba(52, 179, 122, 0.12);
+  --green-border: rgba(52, 179, 122, 0.30);
+
+  --accent: var(--cyan);
+  --accent-dim: var(--cyan-dim);
+  --accent-border: var(--cyan-border);
+  --accent-ink: #081014;
+  --accent-text: #7BE1ED;
+  --accent-secondary: var(--amber);
+
+  /* Radii & Motion */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-door: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.24);
+
+  /* Context-Separated Typography */
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: 'Segoe UI Variable Display', 'Bahnschrift', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace;
+}
+
+[data-theme="babel-amber"] {
+  --black: #080706;
+  --bg-base: #0C0B09;
+  --bg-surface: #12100D;
+  --bg-elevated: #191612;
+  --bg-subtle: #15120E;
+  --bg-code: #0A0907;
+
+  --text-primary: #EDE7DC;
+  --text-secondary: #A69B8A;
+  --text-muted: #706657;
+  --text-faint: #4E473C;
+
+  --cyan: #D99B38;
+  --cyan-dim: rgba(217, 155, 56, 0.13);
+  --cyan-border: rgba(217, 155, 56, 0.32);
+  --amber: #DF7F3E;
+  --amber-dim: rgba(223, 127, 62, 0.13);
+  --amber-border: rgba(223, 127, 62, 0.32);
+
+  --accent: #D99B38;
+  --accent-dim: rgba(217, 155, 56, 0.13);
+  --accent-border: rgba(217, 155, 56, 0.32);
+  --accent-ink: #120E08;
+  --accent-text: #EDC47C;
+  --accent-secondary: #DF7F3E;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-base);
+  font-family: var(--font-sans);
+  font-size: var(--fluid-font);
+  line-height: var(--fluid-line-height);
+  color: var(--text-primary);
+  cursor: default;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+}
+
+/* Inline 1.5px stroke SVG icon utility */
+.ui-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ui-icon-sm {
+  width: 12px;
+  height: 12px;
+}
+.ui-icon-lg {
+  width: 22px;
+  height: 22px;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Quiet Hairline Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

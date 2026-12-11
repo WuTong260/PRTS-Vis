@@ -4,26 +4,53 @@
  */
 
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { expandPath, validatePathSecurity } from '../utils/pathSecurity.js';
+import { expandPath, validatePathSecurityAsync } from '../utils/pathSecurity.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-function matchGlob(filename, pattern) {
-  const parts = pattern.split('**/');
-  if (parts.length === 2) {
-    const prefix = parts[0];
-    const suffix = parts[1].replace(/\*/g, '[^/]*');
-    return new RegExp('^' + prefix + suffix + '$').test(filename);
+const IGNORED_DIRS = new Set([
+  'node_modules', '.git', 'dist', 'release', 'build', '.venv', 'venv', '__pycache__', '.next', 'coverage',
+]);
+
+/**
+ * Convert a glob pattern into a RegExp supporting *, **, ?, and escaping regex metacharacters.
+ */
+export function globToRegExp(pattern) {
+  const normalized = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+  let regexStr = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i];
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 3;
+        } else {
+          regexStr += '.*';
+          i += 2;
+        }
+      } else {
+        regexStr += '[^/]*';
+        i += 1;
+      }
+    } else if (ch === '?') {
+      regexStr += '[^/]';
+      i += 1;
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      regexStr += '\\' + ch;
+      i += 1;
+    } else {
+      regexStr += ch;
+      i += 1;
+    }
   }
-  const regexPattern = pattern.replace(/\*/g, '[^/]*').replace(/\?/g, '.');
-  return new RegExp('^' + regexPattern + '$').test(filename);
+  regexStr += '$';
+  return new RegExp(regexStr, process.platform === 'win32' ? 'i' : '');
 }
 
-async function searchDirectory(dirPath, pattern, results = [], depth = 0) {
-  if (results.length >= 100) return results;
-
-  const securityCheck = validatePathSecurity(dirPath);
-  if (!securityCheck.valid) return results;
+async function searchDirectory(rootDir, dirPath, regex, matchBasenameOnly, results = [], depth = 0) {
+  if (results.length >= 200 || depth > 12) return results;
 
   let entries;
   try {
@@ -33,14 +60,19 @@ async function searchDirectory(dirPath, pattern, results = [], depth = 0) {
   }
 
   for (const entry of entries) {
+    if (results.length >= 200) break;
+    if (entry.isSymbolicLink()) continue;
+
     const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory() && depth < 10) {
-      const childCheck = validatePathSecurity(fullPath);
-      if (childCheck.valid) {
-        await searchDirectory(fullPath, pattern, results, depth + 1);
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      await searchDirectory(rootDir, fullPath, regex, matchBasenameOnly, results, depth + 1);
+    } else if (entry.isFile()) {
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      const target = matchBasenameOnly ? entry.name : relPath;
+      if (regex.test(target)) {
+        results.push(fullPath);
       }
-    } else if (entry.isFile() && matchGlob(entry.name, pattern)) {
-      results.push(fullPath);
     }
   }
   return results;
@@ -48,11 +80,11 @@ async function searchDirectory(dirPath, pattern, results = [], depth = 0) {
 
 export const GlobTool = {
   name: 'glob',
-  description: '搜索匹配 glob 模式的文件',
+  description: '搜索匹配 glob 模式的文件（支持 *.js, src/**/*.js 等）',
   inputSchema: {
     type: 'object',
     properties: {
-      pattern: { type: 'string', description: 'Glob 模式，如 *.js, **/*.ts' },
+      pattern: { type: 'string', description: 'Glob 模式，如 *.js, **/*.ts, src/**/*.js' },
       path: { type: 'string', optional: true, description: '搜索目录（默认 cwd）' },
     },
     required: ['pattern'],
@@ -65,12 +97,24 @@ export const GlobTool = {
 
   async call(args, options = {}) {
     const cwd = options.context?.cwd || process.cwd();
-    const searchPath = args.path ? expandPath(args.path, cwd) : cwd;
+    const workspaceRoot = options.context?.workspaceRoot || cwd;
+    const rawTarget = args.path || '.';
 
-    const securityCheck = validatePathSecurity(searchPath);
+    const securityCheck = await validatePathSecurityAsync(rawTarget, {
+      baseDir: cwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+    });
     if (!securityCheck.valid) throw new Error(securityCheck.error);
 
-    const results = await searchDirectory(searchPath, args.pattern);
-    return { files: results.slice(0, 100), count: results.length, truncated: results.length > 100 };
+    const searchPath = expandPath(rawTarget, cwd);
+    const matchBasenameOnly = !args.pattern.includes('/') && !args.pattern.includes('\\');
+    const regex = globToRegExp(args.pattern);
+    const results = await searchDirectory(searchPath, searchPath, regex, matchBasenameOnly);
+    return {
+      files: results.slice(0, 100),
+      count: results.length,
+      truncated: results.length > 100,
+    };
   },
 };

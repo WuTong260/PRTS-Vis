@@ -1,115 +1,89 @@
-function escapeHtml(text) {
-  return text
+/**
+ * Safe Markdown Renderer - Powered by marked + DOMPurify with strict URL protocol whitelisting
+ * Eliminates HTML attribute escape & javascript: URI XSS -> RCE vectors.
+ * @module js/markedLocal
+ */
+
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
+
+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
+
+function escapeAttr(str) {
+  return String(str || '')
     .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
 
-function parseInline(text) {
-  text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
-  return text;
-}
-
-export function parse(md) {
-  if (!md) return '';
-  var lines = md.split('\n');
-  var html = '';
-  var inCodeBlock = false;
-  var codeContent = '';
-  var inList = false;
-  var listType = '';
-
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i];
-    var trimmed = line.trim();
-
-    if (trimmed.startsWith('```')) {
-      if (inCodeBlock) {
-        html += '<pre><code>' + escapeHtml(codeContent.trim()) + '</code></pre>';
-        codeContent = '';
-        inCodeBlock = false;
-      } else {
-        inCodeBlock = true;
-      }
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      continue;
+function sanitizeUrl(rawHref) {
+  if (!rawHref || typeof rawHref !== 'string') return '';
+  const trimmed = rawHref.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (ALLOWED_PROTOCOLS.has(parsed.protocol)) {
+      return parsed.toString();
     }
-
-    if (inCodeBlock) {
-      codeContent += line + '\n';
-      continue;
-    }
-
-    if (!trimmed) {
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      continue;
-    }
-
-    if (/^#{1,6}\s/.test(trimmed)) {
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      var level = trimmed.match(/^(#{1,6})/)[1].length;
-      var hText = parseInline(escapeHtml(trimmed.replace(/^#{1,6}\s*/, '')));
-      html += '<h' + level + '>' + hText + '</h' + level + '>';
-      continue;
-    }
-
-    if (/^[-*_]{3,}$/.test(trimmed)) {
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      html += '<hr>';
-      continue;
-    }
-
-    if (trimmed.startsWith('> ')) {
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      html += '<blockquote><p>' + parseInline(escapeHtml(trimmed.slice(2))) + '</p></blockquote>';
-      continue;
-    }
-
-    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-      var cells = trimmed.split('|').filter(function (c) { return c.trim(); });
-      var isSep = /^\|[\s:-]+\|/.test(trimmed);
-      if (isSep) continue;
-      html += '<tr>';
-      for (var c = 0; c < cells.length; c++) {
-        var tag = (i > 0 && lines[i - 1] && lines[i - 1].trim().startsWith('|') && !/^\|[\s:-]+\|/.test(lines[i - 1].trim())) ? 'td' : 'th';
-        html += '<' + tag + '>' + parseInline(escapeHtml(cells[c].trim())) + '</' + tag + '>';
-      }
-      html += '</tr>';
-      continue;
-    }
-
-    if (/^[-*+]\s/.test(trimmed)) {
-      if (!inList || listType !== 'ul') {
-        if (inList) html += (listType === 'ul' ? '</ul>' : '</ol>');
-        html += '<ul>';
-        inList = true;
-        listType = 'ul';
-      }
-      html += '<li>' + parseInline(escapeHtml(trimmed.replace(/^[-*+]\s*/, ''))) + '</li>';
-      continue;
-    }
-
-    if (/^\d+\.\s/.test(trimmed)) {
-      if (!inList || listType !== 'ol') {
-        if (inList) html += (listType === 'ul' ? '</ul>' : '</ol>');
-        html += '<ol>';
-        inList = true;
-        listType = 'ol';
-      }
-      html += '<li>' + parseInline(escapeHtml(trimmed.replace(/^\d+\.\s*/, ''))) + '</li>';
-      continue;
-    }
-
-    if (inList) { html += (listType === 'ul' ? '</ul>' : '</ol>'); inList = false; }
-    html += '<p>' + parseInline(escapeHtml(trimmed)) + '</p>';
+  } catch {
+    // Reject invalid/relative/javascript:/data:/file: links
   }
-
-  if (inList) html += (listType === 'ul' ? '</ul>' : '</ol>');
-  if (inCodeBlock) html += '<pre><code>' + escapeHtml(codeContent.trim()) + '</code></pre>';
-
-  return html;
+  return '';
 }
+
+const renderer = new marked.Renderer();
+
+renderer.link = function ({ href, title, tokens }) {
+  const label = this.parser.parseInline(tokens);
+  const safeHref = sanitizeUrl(href);
+  if (!safeHref) {
+    return `<span class="blocked-link" title="Blocked unsafe URI">${label}</span>`;
+  }
+  const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
+  return `<a href="${escapeAttr(safeHref)}" data-external="true" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
+};
+
+renderer.code = function ({ text, lang }) {
+  const safeLang = (lang || 'text').replace(/[^a-zA-Z0-9_+-]/g, '').slice(0, 24) || 'text';
+  const escaped = escapeAttr(text);
+  return `<div class="code-block-wrap"><div class="code-block-header"><span class="code-lang">${safeLang.toUpperCase()}</span><button type="button" class="btn-copy-code">复制</button></div><pre><code class="language-${safeLang}">${escaped}</code></pre></div>`;
+};
+
+// Disable raw HTML passthrough in markdown source
+renderer.html = function ({ text }) {
+  return escapeAttr(text);
+};
+
+const PURIFY_CONFIG = {
+  ALLOWED_TAGS: [
+    'p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote',
+    'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a', 'span', 'div', 'button',
+  ],
+  ALLOWED_ATTR: ['href', 'title', 'rel', 'class', 'type', 'data-external'],
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'form', 'input', 'svg', 'math'],
+  FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'style'],
+};
+
+/**
+ * Safely parse Markdown into sanitized HTML.
+ * Works both in Browser (DOMPurify with window) and in Node tests (fallback sanitizer when no DOM).
+ * @param {string} md
+ * @returns {string}
+ */
+export function parse(md) {
+  if (!md || typeof md !== 'string') return '';
+  const rawHtml = marked.parse(md, { renderer, gfm: true, breaks: true });
+  if (typeof window !== 'undefined' && typeof DOMPurify?.sanitize === 'function') {
+    return DOMPurify.sanitize(rawHtml, PURIFY_CONFIG);
+  }
+  // Node.js headless fallback (e.g. unit tests without jsdom): strip any event handlers or unsafe schemes
+  return String(rawHtml)
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/href\s*=\s*["']\s*(?:javascript|data|vbscript):[^"']*["']/gi, 'href="#"');
+}
+
+export { sanitizeUrl };

@@ -1,185 +1,414 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="rhodes-cyan">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>PRTS-Vis // TACTICAL TERMINAL</title>
-<link href="https://fonts.loli.net/css2?family=Rajdhani:wght@300;500;600;700&display=swap" rel="stylesheet">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://localhost:5173 http://localhost:5173 http://127.0.0.1:5173;">
+<title>PRTS-Vis</title>
+<style>html,body{margin:0;padding:0;background:#0B0E14;color:#E8ECEF;overflow:hidden;}</style>
 <link rel="stylesheet" href="/src/css/style.css">
 </head>
 <body>
 
 <div id="custom-titlebar">
-  <span class="title-text">PRTS-Vis // TACTICAL TERMINAL</span>
-  <div class="window-controls">
-    <button id="btn-min" title="Minimize">_</button>
-    <button id="btn-max" title="Maximize">[]</button>
-    <button id="btn-close" title="Close">X</button>
+  <div class="titlebar-left">
+    <div class="title-brand">
+      <svg class="title-brand-mark" viewBox="0 0 1024 1024" aria-hidden="true">
+        <path class="mark-slab" d="M260 120H460V880H100V280Z"/>
+        <path class="mark-slab" d="M564 120H924V720L764 880H564Z"/>
+        <rect class="mark-seam" x="488" y="320" width="48" height="360" rx="8"/>
+      </svg>
+      <span class="title-text">PRTS-Vis</span>
+      <span class="title-ver">v1.4</span>
+    </div>
+    <div id="titlebar-telemetry" class="titlebar-telemetry hidden">
+      <button id="tb-workspace" class="tb-pill is-primary" title="点击选择要审计的项目目录">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.5h4.6A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>
+        <span class="tb-label">选择项目</span>
+      </button>
+      <button id="tb-model" class="tb-pill hide-sm" title="点击配置 AI 模型、接口地址与密钥">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/><path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2"/></svg>
+        <span class="tb-label">配置模型</span>
+      </button>
+      <button id="tb-redact" class="tb-pill active-ok hide-sm" title="发给云端 AI 前自动隐藏密钥/Token，点击可在设置中调整">
+        <span class="tb-status-dot" aria-hidden="true"></span>
+        <span class="tb-label">脱敏保护</span>
+      </button>
+      <div class="ctx-gauge hide-sm" title="当前对话上下文记忆占用，超过 85% 会自动压缩摘要">
+        <span id="ctx-gauge-text">CTX 0%</span>
+        <div class="ctx-gauge-bar"><div id="ctx-gauge-fill" class="ctx-gauge-fill"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="titlebar-right">
+    <div id="titlebar-panel-toggles" class="titlebar-telemetry hidden">
+      <button id="tb-help" class="tb-pill" title="查看快速上手指南与常用指令">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.2 6.2a1.8 1.8 0 0 1 3.5.6c0 1.2-1.7 1.5-1.7 2.5"/><circle cx="8" cy="11.6" r="0.5" fill="currentColor" stroke="none"/></svg>
+        <span class="tb-label">帮助</span>
+      </button>
+      <button id="tb-theme" class="tb-pill hide-sm" title="切换罗德岛深炭 / 巴别塔暖炭配色">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11A5.5 5.5 0 0 0 8 2.5z" fill="currentColor" stroke="none"/></svg>
+        <span class="tb-label">罗德岛</span>
+      </button>
+      <button id="tb-toggle-left" class="tb-pill tb-icon-btn is-toggle-on" title="展开/收起左侧文件与会话栏" aria-label="切换左侧栏">
+        <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>
+      </button>
+      <button id="tb-toggle-right" class="tb-pill tb-icon-btn" title="展开/收起右侧系统监控面板（收起可省电降内存）" aria-label="切换右侧监控面板">
+        <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>
+      </button>
+    </div>
+    <div class="window-controls">
+      <button id="btn-min" title="最小化" aria-label="最小化">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8"/></svg>
+      </button>
+      <button id="btn-max" title="最大化 / 还原" aria-label="最大化或还原">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="0.8"/></svg>
+      </button>
+      <button id="btn-close" title="关闭并退出" aria-label="关闭">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+      </button>
+    </div>
   </div>
 </div>
 
 <canvas id="particleCanvas"></canvas>
 
 <div id="hud-container" class="hidden">
-  <div id="left-sidebar">
-    <div class="sidebar-label">[ASSET.TREE]</div>
-    <div id="file-list"></div>
-  </div>
-  <div class="resizer-horizontal"></div>
-  <div id="chat-panel">
-    <div id="chat-history"></div>
-    <div class="resizer-handle"></div>
-    <div id="command-line">
-      <span class="prompt">root@PRTS:~#</span>
-      <textarea id="chat-input" placeholder="Enter command..." autocomplete="off" spellcheck="false" rows="1"></textarea>
-      <button id="btn-clear">[CLEAR]</button>
-      <button id="btn-config">[SYS.CONFIG]</button>
+  <!-- Left Workspace & Session Drawer -->
+  <aside id="left-sidebar">
+    <div class="sidebar-tabs">
+      <button class="sidebar-tab active" data-tab="files" title="浏览当前审计项目文件">文件</button>
+      <button class="sidebar-tab" data-tab="sessions" title="切换或新建多会话历史">对话</button>
+      <button class="sidebar-tab" data-tab="tasks" title="查看 AI 当前审计任务进度">任务</button>
     </div>
-  </div>
-  <div id="sys-monitor-panel" class="hidden">
-    <div class="sys-metrics">
-      <span class="sys-metric cpu">[CPU: --%]</span>
-      <span class="sys-metric ram">[RAM: -- / --]</span>
-      <span class="sys-metric gpu">[GPU: --%]</span>
-      <span class="sys-metric temp">[TEMP: --°C]</span>
+
+    <div class="sidebar-pane active" data-pane="files">
+      <div class="sidebar-pane-header">
+        <span id="sidebar-workspace-name" class="sidebar-pane-title" title="当前挂载的项目目录">未选择项目目录</span>
+        <div class="sidebar-pane-actions">
+          <button id="btn-switch-workspace" class="sidebar-mini-btn" title="选择或切换项目目录">切换</button>
+          <button id="btn-refresh-files" class="sidebar-mini-btn" title="刷新目录文件列表">刷新</button>
+        </div>
+      </div>
+      <div id="file-list" class="sidebar-list"></div>
+    </div>
+
+    <div class="sidebar-pane" data-pane="sessions">
+      <div class="sidebar-pane-header">
+        <span class="sidebar-pane-title">历史对话</span>
+        <button id="btn-new-session" class="sidebar-mini-btn" title="开启全新独立对话">新建</button>
+      </div>
+      <div id="session-list" class="sidebar-list"></div>
+    </div>
+
+    <div class="sidebar-pane" data-pane="tasks">
+      <div class="sidebar-pane-header">
+        <span class="sidebar-pane-title">审计任务清单</span>
+      </div>
+      <div id="task-list" class="sidebar-list"></div>
+    </div>
+  </aside>
+
+  <div class="resizer-horizontal"></div>
+
+  <!-- Center Audit Terminal -->
+  <main id="chat-panel">
+    <div id="threat-summary-bar" class="threat-summary-bar is-empty">
+      <div class="threat-counters">
+        <span class="t-count crit" title="严重漏洞">严重 <strong id="cnt-crit">0</strong></span>
+        <span class="t-count high" title="高危漏洞">高危 <strong id="cnt-high">0</strong></span>
+        <span class="t-count med" title="中危风险">中危 <strong id="cnt-med">0</strong></span>
+        <span class="t-count low" title="低危与提示信息">低危 <strong id="cnt-low">0</strong></span>
+      </div>
+      <div class="export-actions">
+        <button id="btn-export-md" class="sidebar-mini-btn" title="将本会话发现的威胁导出为 Markdown 审计报告">导出 Markdown</button>
+        <button id="btn-export-sarif" class="sidebar-mini-btn" title="导出 SARIF 2.1.0 报告（通用安全扫描标准格式，可导入 GitHub Code Scanning）">导出 SARIF</button>
+      </div>
+    </div>
+
+    <div id="chat-history"></div>
+
+    <div id="command-line">
+      <div class="composer-shell">
+        <div class="composer-box">
+          <span class="prompt">&gt;</span>
+          <textarea id="chat-input" placeholder="输入安全审计问题或指令，也可直接拖拽文件到窗口中..." autocomplete="off" spellcheck="false" rows="1"></textarea>
+        </div>
+        <div class="composer-toolbar">
+          <div class="composer-left-actions">
+            <button id="btn-attach-file" class="tactical-btn ghost" title="选择代码、日志、配置文件或 .docx 文档进行安全审计（本地自动脱敏）">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7.2l-5.8 5.8a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2 2 0 0 1 2.8 2.8L6 11.3a.9.9 0 0 1-1.3-1.3l5.2-5.2"/></svg>
+              <span>添加文件</span>
+            </button>
+            <button id="btn-quick-new-session" class="tactical-btn ghost" title="新建一个全新空白对话">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+              <span>新对话</span>
+            </button>
+            <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
           </div>
-    <canvas id="sys-visualizer"></canvas>
+          <div class="cmd-actions">
+            <button id="btn-stop" class="tactical-btn danger hidden" title="立即中止当前生成或工具调用">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor" stroke="none"/></svg>
+              <span>停止</span>
+            </button>
+            <button id="btn-clear" class="tactical-btn ghost" title="清空当前对话记录">清空</button>
+            <button id="btn-config" class="tactical-btn ghost" title="打开模型与系统设置">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>
+              <span>设置</span>
+            </button>
+            <button id="btn-send" class="tactical-btn primary" title="发送消息 (Enter)">
+              <span>发送</span>
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Right Hardware Telemetry (Collapsed by default to keep workspace focused and save GPU/CPU) -->
+  <aside id="sys-monitor-panel" class="hidden collapsed">
+    <div class="sys-metrics">
+      <span class="sys-metric cpu">CPU --%</span>
+      <span class="sys-metric ram">RAM --</span>
+      <span class="sys-metric gpu">GPU --%</span>
+      <span class="sys-metric temp">TEMP --°C</span>
+    </div>
+    <div class="visualizer-wrap">
+      <div class="visualizer-legend">
+        <span class="legend-cpu">CPU</span>
+        <span class="legend-ram">RAM</span>
+        <span id="visualizer-peak">PEAK --%</span>
+      </div>
+      <canvas id="sys-visualizer"></canvas>
+    </div>
     <div id="sys-specs-matrix"></div>
     <div id="sys-history"></div>
-	    <button id="btn-update">[UPDATE]</button>
-  </div>
+    <button id="btn-update" class="tactical-btn">检查软件更新</button>
+  </aside>
 </div>
 
-<div id="drag-overlay" class="hidden"><span>DROP TO ANALYZE</span></div>
+<div id="drag-overlay" class="hidden"><span>松开鼠标即可审计文件（本地自动脱敏）</span></div>
 
-<div id="config-modal" class="hidden">
-  <div class="config-overlay"></div>
+<!-- System Configuration Modal -->
+<div id="config-modal" class="modal-backdrop hidden">
+  <div class="config-overlay" data-close-modal="config-modal"></div>
   <div class="config-panel">
-    <div class="config-title">[SYSTEM CONFIGURATION]</div>
+    <div class="config-title">
+      <span>系统与模型配置</span>
+      <span class="config-title-sub">SYSTEM CONFIG</span>
+    </div>
     <div class="config-field">
-      <label>Provider</label>
+      <label>模型服务商 (Provider)</label>
       <select id="config-provider">
+        <option value="DeepSeek">DeepSeek（性价比高）</option>
         <option value="OpenAI">OpenAI</option>
-        <option value="DeepSeek">DeepSeek</option>
-        <option value="SiliconFlow">SiliconFlow</option>
-        <option value="Custom">Custom</option>
+        <option value="SiliconFlow">SiliconFlow（硅基流动）</option>
+        <option value="Ollama">Ollama（本地离线免费，无需密钥）</option>
+        <option value="LMStudio">LM Studio（本地离线）</option>
+        <option value="Custom">自定义 OpenAI 兼容接口</option>
       </select>
     </div>
     <div class="config-field">
-      <label>Base URL</label>
-      <input type="text" id="config-url" placeholder="https://api.openai.com/v1/chat/completions" autocomplete="off" spellcheck="false" />
+      <label>接口地址 (Base URL)</label>
+      <input type="text" id="config-url" placeholder="https://api.deepseek.com/v1/chat/completions" autocomplete="off" spellcheck="false" />
     </div>
     <div class="config-field">
-      <label>API Key</label>
-      <input type="password" id="config-key" placeholder="sk-..." autocomplete="off" />
+      <label>
+        <span>API 密钥</span>
+        <span id="config-key-status" class="field-hint"></span>
+      </label>
+      <input type="password" id="config-key" placeholder="留空则保持已加密保存的密钥不变..." autocomplete="off" />
     </div>
     <div class="config-field">
-      <label>Model Name</label>
-      <input type="text" id="config-model" placeholder="gpt-4o" autocomplete="off" spellcheck="false" />
+      <label>模型名称 (Model)</label>
+      <input type="text" id="config-model" placeholder="deepseek-chat / gpt-4o / qwen2.5-coder:14b" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="config-field">
+      <label>
+        <span>单轮最大工具步数 (Max Steps)</span>
+        <span class="field-hint">10–60 步，默认 25</span>
+      </label>
+      <div class="range-field-row">
+        <input type="range" id="config-max-steps" min="10" max="60" step="1" value="25" />
+        <span id="config-max-steps-val" class="range-value-badge">25 步</span>
+      </div>
+    </div>
+    <div class="config-field">
+      <label>界面配色主题</label>
+      <select id="config-theme">
+        <option value="rhodes-cyan">罗德岛深炭 (Rhodes Cyan)</option>
+        <option value="babel-amber">巴别塔暖炭 (Babel Amber)</option>
+      </select>
+    </div>
+    <div class="config-toggles">
+      <label class="toggle-row">
+        <span>本地敏感凭证自动脱敏（发给云端前隐藏密钥）</span>
+        <input type="checkbox" id="config-redact" checked />
+      </label>
+      <label class="toggle-row">
+        <span>下次启动跳过开屏过场动画</span>
+        <input type="checkbox" id="config-skip-boot" />
+      </label>
+      <label class="toggle-row">
+        <span>低功耗模式（关闭背景静态星尘粒子，进一步省电降内存）</span>
+        <input type="checkbox" id="config-low-power" />
+      </label>
     </div>
     <div class="config-actions">
-      <button id="btn-cancel">[CANCEL]</button>
-      <button id="btn-apply">[APPLY]</button>
+      <button id="btn-cancel">取消</button>
+      <button id="btn-apply">保存配置</button>
     </div>
   </div>
 </div>
 
-<div class="blast-doors-container interactive" id="blastDoors">
-  <div class="gate-left">
-    <div class="door-layer layer-3"></div>
-    <div class="door-layer layer-2"></div>
-    <div class="door-layer layer-1"></div>
+<!-- In-HUD Quick Help Guide Modal -->
+<div id="help-modal" class="modal-backdrop hidden">
+  <div class="config-overlay" data-close-modal="help-modal"></div>
+  <div class="config-panel help-panel">
+    <div class="config-title">
+      <span>快速上手指南</span>
+      <span class="config-title-sub">QUICK START</span>
+    </div>
+    <div class="help-steps">
+      <div class="help-step">
+        <div class="help-step-title">第 1 步：连接 AI 模型引擎</div>
+        <div class="help-step-body">点击顶栏「配置模型」选择 DeepSeek / OpenAI / 硅基流动填入 API Key，或选择本地 <strong>Ollama</strong>（免费离线运行，无需密钥）。密钥通过系统级安全存储加密保存。</div>
+      </div>
+      <div class="help-step">
+        <div class="help-step-title">第 2 步：选择要审计的项目目录（或直接添加文件）</div>
+        <div class="help-step-body">点击「选择项目」挂载您的代码仓库。如果只想审查单个配置文件或日志，可直接点击底部的「添加文件」或把文件拖进窗口，软件会在本地先脱敏密钥再分析。</div>
+      </div>
+      <div class="help-step">
+        <div class="help-step-title">第 3 步：发起审计、确认敏感操作并导出报告</div>
+        <div class="help-step-body">只读查询会自动执行；涉及修改文件或执行命令时会弹窗请您二次确认。扫描出的威胁会自动汇总在顶部，支持一键导出 Markdown 或 SARIF 2.1.0 报告。</div>
+      </div>
+    </div>
+    <div class="config-field">
+      <label>点击下方任意示例，立即体验：</label>
+      <div class="help-examples">
+        <button type="button" class="help-example-btn" data-help-prompt="请查询 Log4j 2.14.1 和 Redis 5.0.5 的高危 CVE 漏洞详情，并给出升级修复建议。">查询常见组件（Log4j / Redis）的高危 CVE 漏洞</button>
+        <button type="button" class="help-example-btn" data-help-prompt="请扫描当前项目工作区的依赖清单，识别存在已知漏洞的第三方库并列出升级版本。" data-needs-workspace="true">一键扫描当前项目的第三方依赖漏洞 (SCA)</button>
+        <button type="button" class="help-example-btn" data-help-prompt="请排查当前项目中的配置文件与源码，检测是否存在硬编码密钥、API Token 或数据库密码泄露。" data-needs-workspace="true">排查项目代码中的硬编码密钥与敏感凭证泄露</button>
+      </div>
+    </div>
+    <div class="config-actions">
+      <button id="btn-help-close">我知道了</button>
+    </div>
   </div>
-  <div class="gate-right">
-    <div class="door-layer layer-3"></div>
-    <div class="door-layer layer-2"></div>
-    <div class="door-layer layer-1"></div>
-  </div>
-  <div class="door-seam-glow" id="seamGlow"></div>
 </div>
 
-<div class="wireframe-sphere-container">
-  <div class="wireframe-sphere" id="wireframeSphere">
-    <div class="ring ring-1"></div>
-    <div class="ring ring-2"></div>
-    <div class="ring ring-3"></div>
-    <div class="ring ring-4"></div>
-    <div class="ring ring-5"></div>
-    <div class="ring ring-6"></div>
-    <div class="ring ring-7"></div>
-    <div class="ring ring-8"></div>
-    <div class="ring ring-9"></div>
-    <div class="ring ring-10"></div>
+<!-- In-HUD Tactical Authorization Modal (Replaces native OS dialog) -->
+<div id="approval-modal" class="modal-backdrop hidden">
+  <div class="config-overlay"></div>
+  <div class="approval-panel">
+    <div class="approval-title">
+      <span>安全操作确认</span>
+      <span id="approval-timer">60s</span>
+    </div>
+    <div class="approval-meta">
+      <div>请求工具：<span id="approval-tool-name" class="approval-tool-badge">--</span></div>
+      <div id="approval-desc" class="approval-desc">AI 申请执行敏感操作，请核对下方参数后决定是否放行。</div>
+      <div id="approval-warnings" class="approval-warnings hidden"></div>
+      <div>调用参数（已本地脱敏）：</div>
+      <pre id="approval-args" class="approval-args">{}</pre>
+    </div>
+    <div class="config-actions">
+      <button id="btn-approve-deny">拒绝 (Esc)</button>
+      <button id="btn-approve-session">本会话同类自动允许</button>
+      <button id="btn-approve-once">仅允许本次</button>
+    </div>
   </div>
 </div>
 
-<div id="loading-app">
-  <div class="vignette-overlay"></div>
-  <div class="noise-overlay"></div>
-  <div class="hexgrid-overlay"></div>
-  <div class="scanlines-overlay"></div>
-  <div class="grid-overlay"></div>
-  <div class="crosshair crosshair-tl"></div>
-  <div class="crosshair crosshair-tr"></div>
-  <div class="crosshair crosshair-bl"></div>
-  <div class="crosshair crosshair-br"></div>
+<!-- In-HUD Interactive Question Modal (AskUserQuestionTool) -->
+<div id="ask-modal" class="modal-backdrop hidden">
+  <div class="config-overlay"></div>
+  <div class="config-panel">
+    <div class="config-title">
+      <span>需要您补充确认</span>
+      <span class="config-title-sub">CLARIFICATION</span>
+    </div>
+    <div id="ask-questions-container" class="approval-meta"></div>
+    <div class="config-actions">
+      <button id="btn-ask-cancel">取消</button>
+      <button id="btn-ask-submit">确认提交</button>
+    </div>
+  </div>
+</div>
 
-  <div class="boot-cursor" id="bootCursor">
-    <span class="boot-text" id="bootText"></span>
-    <span class="cursor-block"></span>
+<!-- 2.45s Precision Aperture & Stepped Vault Boot Stage -->
+<div id="boot-stage" class="boot-stage" aria-hidden="true">
+  <!-- Two-Tier Stepped Vault Doors (Left & Right with 95ms mechanical parallax) -->
+  <div class="boot-door-group boot-door-group-left">
+    <div class="boot-door boot-door-sub boot-door-sub-left"></div>
+    <div class="boot-door boot-door-main boot-door-main-left"></div>
+  </div>
+  <div class="boot-door-group boot-door-group-right">
+    <div class="boot-door boot-door-sub boot-door-sub-right"></div>
+    <div class="boot-door boot-door-main boot-door-main-right"></div>
   </div>
 
-  <div class="main-content" id="mainContent">
-    <div class="status-bar-top">
-      <span>SYS.ID:<span class="sys-id"> PRTS-Vis</span></span>
-      <span id="clockDisplay">--:--:--</span>
-      <span>NODE:<span class="sys-id"> PRTS-Vis</span></span>
+  <!-- Full-height vertical optical seam line -->
+  <div class="boot-center-seam"></div>
+
+  <!-- Architectural Registration Frame & Micro Telemetry -->
+  <div class="boot-frame">
+    <span class="boot-corner corner-tl"></span>
+    <span class="boot-corner corner-tr"></span>
+    <span class="boot-corner corner-bl"></span>
+    <span class="boot-corner corner-br"></span>
+
+    <div class="boot-meta boot-meta-tl">
+      <span class="boot-meta-code">PRTS // UNIT-01</span>
+      <span class="boot-meta-dim">BUILD 1.4.0</span>
+    </div>
+    <div class="boot-meta boot-meta-tr">
+      <span class="boot-meta-dim">SANDBOXED KERNEL</span>
+      <span class="boot-meta-code">19 TOOLS</span>
+    </div>
+    <div class="boot-meta boot-meta-bl">
+      <span class="boot-step-dot"></span>
+      <span id="bootPhaseText" class="boot-meta-code">01  INIT SANDBOX KERNEL</span>
+    </div>
+    <div class="boot-meta boot-meta-br">
+      <span id="bootPct" class="boot-pct">000%</span>
+      <button id="btn-skip-boot" class="boot-skip-hint" type="button">ESC 跳过</button>
+    </div>
+  </div>
+
+  <!-- Hero Precision Aperture + Monumental Zoom-Split Seam Monoliths -->
+  <div class="boot-center" id="bootCenter">
+    <div class="boot-halo"></div>
+    <div class="boot-emblem-rig">
+      <!-- Outer & Inner Precision Compass Rings -->
+      <svg class="boot-aperture-svg" viewBox="0 0 320 320" aria-hidden="true">
+        <g class="aperture-outer">
+          <circle cx="160" cy="160" r="144" class="ring-hairline"/>
+          <path d="M160 6v12M160 302v12M6 160h12M302 160h12" class="ring-tick-strong"/>
+          <path d="M58 58l8 8M262 58l-8 8M58 262l8-8M262 262l-8-8" class="ring-tick"/>
+        </g>
+        <g class="aperture-inner">
+          <circle cx="160" cy="160" r="116" class="ring-dashed"/>
+          <path d="M160 44 A116 116 0 0 1 242 78" class="ring-accent-arc"/>
+          <path d="M160 276 A116 116 0 0 1 78 242" class="ring-accent-arc"/>
+        </g>
+      </svg>
+
+      <!-- Twin Crisp White Monolith Door Leaves (76x176, seam-anchored transform-origin: grows outward while splitting, never blocks center) -->
+      <div class="boot-slab boot-slab-left"></div>
+      <div class="boot-slab boot-slab-right"></div>
+      <div class="boot-slab-seam"></div>
     </div>
 
-    <div class="loading-section">
-      <div class="loading-label">PRTS-Vis</div>
-      <div class="loading-subtitle">TACTICAL TERMINAL</div>
-      <div class="progress-percentage" id="progressPercent">0.00%</div>
-      <div class="progress-track-dual">
-        <div class="progress-bar-side progress-bar-left" id="barLeft"></div>
-        <div class="progress-bar-side progress-bar-right" id="barRight"></div>
-        <div class="progress-gap-glow" id="gapGlow"></div>
+    <div class="boot-brand-lockup">
+      <div class="boot-wordmark">PRTS-Vis</div>
+      <div class="boot-divider"></div>
+      <div class="boot-subtitle">SECURITY AUDIT WORKSTATION</div>
+      <div class="boot-progress-track">
+        <div id="bootProgressFill" class="boot-progress-fill"></div>
       </div>
-      <div class="status-tag" id="statusTag">NEURAL CONNECT // STANDBY</div>
-      <div class="enter-button-wrap" id="enterWrap">
-        <button class="enter-button" id="enterBtn">LOG IN</button>
-      </div>
-    </div>
-
-    <div class="side-panel panel-left" id="panelLeft">
-      <div class="panel-inner">
-        <div class="panel-line"></div>
-        <div class="panel-label">SYSTEM</div>
-        <div class="panel-value">PRTS-Vis</div>
-        <div class="panel-divider"></div>
-        <div class="panel-label">SEC PROTOCOL</div>
-        <div class="panel-value sys-ok">ACTIVE</div>
-        <div class="panel-divider"></div>
-        <div class="panel-label">DEVELOPER</div>
-        <div class="panel-value panel-dev">稚生</div>
-      </div>
-    </div>
-    <div class="side-panel panel-right" id="panelRight">
-      <div class="panel-inner">
-        <div class="panel-line"></div>
-        <div class="panel-label">ORIGINIUM</div>
-        <div class="panel-value">STABLE</div>
-        <div class="panel-divider"></div>
-        <div class="panel-label">NEURAL CLOUD</div>
-        <div class="panel-value sys-ok">SYNCED</div>
-        <div class="panel-divider"></div>
-        <div class="panel-label">LATENCY</div>
-        <div class="panel-value">12ms</div>
-      </div>
-    </div>
-
-    <div class="terminal-log-area" id="logArea">
-      <div class="log-lines" id="logLines"></div>
     </div>
   </div>
 </div>

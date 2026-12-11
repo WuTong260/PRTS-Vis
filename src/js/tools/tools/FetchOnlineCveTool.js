@@ -1,38 +1,141 @@
 /**
- * FetchOnlineCveTool - Fetch real-time CVE data from GitHub Advisory API
+ * FetchOnlineCveTool - Multi-source vulnerability intelligence (OSV.dev + GitHub Advisory)
+ * with 24h local TTL disk cache and SemVer version precision.
  * @module tools/tools/FetchOnlineCveTool
  */
 
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
+
+const CACHE_DIR = path.join(os.homedir(), '.prts-vis', 'cache');
+const CACHE_FILE = path.join(CACHE_DIR, 'vuln-cache.json');
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
 const SCHEMA = {
   type: 'object',
   properties: {
     software_name: {
       type: 'string',
-      description: 'Software name to query (e.g., redis, log4j, openssh)',
+      description: 'Software or package name to query (e.g., redis, log4j, lodash, express)',
       minLength: 2,
       maxLength: 128,
+    },
+    version: {
+      type: 'string',
+      optional: true,
+      description: 'Optional exact version for OSV.dev precision matching (e.g., 4.17.20)',
+    },
+    ecosystem: {
+      type: 'string',
+      optional: true,
+      description: 'Optional package ecosystem for OSV.dev (npm, PyPI, Maven, Go, crates.io, NuGet, Packagist)',
     },
   },
   required: ['software_name'],
 };
 
-// Degradation strategy - fallback to local analysis when online fails
-const DEGRADATION = {
-  strategy: 'fallback_to_knowledge',
-  message: 'Online CVE fetch unavailable. Consider using query_local_cve for local database lookup.',
-};
+async function readCache(key) {
+  try {
+    const raw = await fs.readFile(CACHE_FILE, 'utf-8');
+    const store = JSON.parse(raw);
+    const entry = store[key];
+    if (entry && Date.now() - entry.cachedAt < CACHE_TTL_MS) {
+      return entry.data;
+    }
+  } catch {}
+  return null;
+}
 
-/**
- * @type {Object}
- */
+async function writeCache(key, data) {
+  try {
+    await fs.mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
+    let store = {};
+    try {
+      store = JSON.parse(await fs.readFile(CACHE_FILE, 'utf-8'));
+    } catch {}
+    // Prune expired entries & cap cache size
+    const now = Date.now();
+    for (const [k, v] of Object.entries(store)) {
+      if (!v || now - v.cachedAt > CACHE_TTL_MS) delete store[k];
+    }
+    const keys = Object.keys(store);
+    if (keys.length > 200) {
+      for (const oldKey of keys.slice(0, keys.length - 180)) delete store[oldKey];
+    }
+    store[key] = { cachedAt: now, data };
+    await fs.writeFile(CACHE_FILE, JSON.stringify(store, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  } catch {}
+}
+
+function normalizeOsvSeverity(vuln) {
+  const dbSev = vuln.database_specific?.severity;
+  if (dbSev) return String(dbSev).toUpperCase();
+  const score = vuln.severity?.[0]?.score;
+  if (typeof score === 'string' && /CVSS/i.test(score)) return 'HIGH';
+  return 'UNKNOWN';
+}
+
+async function queryOsv(packageName, version, ecosystem, fetchFn) {
+  const body = { package: { name: packageName } };
+  if (ecosystem) body.package.ecosystem = ecosystem;
+  if (version && version.toLowerCase() !== 'unknown') body.version = version;
+
+  const resp = await fetchFn('https://api.osv.dev/v1/query', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'PRTS-Vis/1.3' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!resp.ok) throw new Error(`OSV HTTP ${resp.status}`);
+  const data = await resp.json();
+  const vulns = Array.isArray(data.vulns) ? data.vulns : [];
+  return vulns.slice(0, 10).map((v) => ({
+    id: (v.aliases && v.aliases.find((a) => a.startsWith('CVE-'))) || v.id,
+    osvId: v.id,
+    severity: normalizeOsvSeverity(v),
+    summary: (v.summary || v.details || 'No summary').replace(/\s+/g, ' ').slice(0, 180),
+    published: v.published,
+    modified: v.modified,
+    references: (v.references || []).slice(0, 3).map((r) => r.url).filter(Boolean),
+  }));
+}
+
+async function queryGitHubAdvisory(keyword, fetchFn) {
+  const headers = {
+    'Accept': 'application/vnd.github+json',
+    'User-Agent': 'PRTS-Vis/1.3',
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  const url = `https://api.github.com/advisories?query=${encodeURIComponent(keyword)}&per_page=10`;
+  const resp = await fetchFn(url, {
+    headers,
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!resp.ok) throw new Error(`GHSA HTTP ${resp.status}`);
+  const results = await resp.json();
+  const advisories = Array.isArray(results) ? results : [];
+  return advisories.slice(0, 10).map((item) => ({
+    id: item.cve_id || item.ghsa_id || 'UNKNOWN',
+    ghsaId: item.ghsa_id,
+    severity: (item.severity || 'unknown').toUpperCase(),
+    summary: (item.summary || item.description || 'No description').replace(/\s+/g, ' ').slice(0, 180),
+    published: item.published_at,
+    cvss: item.cvss?.score || null,
+    cwe: item.cwes?.map((c) => c.cwe_id || c.name) || [],
+    references: (item.references || []).slice(0, 3),
+  }));
+}
+
 export const FetchOnlineCveTool = {
   name: 'fetch_online_cve',
-  description: 'Fetch real-time CVE vulnerability data from GitHub Advisory API. Use when local database misses or user requests latest intelligence.',
+  description: '从 OSV.dev 和 GitHub Advisory 获取实时在线 CVE 漏洞情报（支持指定版本与生态，内置 24h 本地缓存）。',
   inputSchema: SCHEMA,
   category: 'cve',
-  timeout: 15000,
+  timeout: 18000,
   accessMode: TOOL_ACCESS_MODE.READ,
 
   isConcurrencySafe: () => true,
@@ -42,124 +145,75 @@ export const FetchOnlineCveTool = {
 
   getResourceId: (args) => `cve_online_${args.software_name || 'unknown'}`,
 
-  validateInput(input) {
-    const errors = [];
-
-    if (!input || typeof input !== 'object') {
-      return { valid: false, errors: [{ field: 'software_name', type: 'required', hint: 'software_name is required' }] };
-    }
-
-    if (typeof input.software_name !== 'string' || input.software_name.trim().length < 2) {
-      errors.push({
-        field: 'software_name',
-        type: 'minLength',
-        hint: 'software_name must be at least 2 characters',
-      });
-    }
-
-    return { valid: errors.length === 0, errors, data: errors.length === 0 ? input : null };
-  },
-
   async call(args, options = {}) {
-    const { onProgress } = options;
-    const softwareName = (args.software_name || '').toLowerCase().trim();
+    const fetchFn = options.fetchFn || fetch;
+    const softwareName = (args.software_name || '').trim();
+    const version = (args.version || '').trim();
+    const ecosystem = (args.ecosystem || '').trim();
+    const cacheKey = `${ecosystem || 'any'}:${softwareName.toLowerCase()}:${version || 'any'}`;
 
-    console.log('[CVE.TOOL] Online fetch:', softwareName);
-    onProgress?.({ type: 'fetching', source: 'github_advisory' });
-
-    // Normalize software name
-    let keyword = softwareName;
-    if (keyword.includes(' ')) {
-      keyword = keyword.split(' ').pop();
+    const cached = await readCache(cacheKey);
+    if (cached) {
+      return { ...cached, fromCache: true };
     }
 
-    try {
-      const url = `https://api.github.com/advisories?query=${encodeURIComponent(keyword)}`;
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(12000),
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'PRTS-Vis/1.0',
-        },
-      });
+    const errors = [];
+    let advisories = [];
+    let source = '';
 
-      onProgress?.({ type: 'received', status: response.status });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    // 1. Prefer OSV.dev when ecosystem or version is provided (or always try first for exactness)
+    if (ecosystem || version) {
+      try {
+        advisories = await queryOsv(softwareName, version, ecosystem, fetchFn);
+        source = 'osv.dev';
+      } catch (e) {
+        errors.push(`OSV: ${e.message}`);
       }
+    }
 
-      const results = await response.json();
-      const advisories = Array.isArray(results) ? results : [];
-
-      if (advisories.length === 0) {
-        return {
-          status: 'safe',
-          software: keyword,
-          message: `No related vulnerabilities found in GitHub Advisory for ${keyword}`,
-          source: 'online',
-          queryTime: Date.now(),
-        };
+    // 2. Query GitHub Advisory if OSV returned empty or wasn't queried
+    if (advisories.length === 0) {
+      try {
+        const keyword = softwareName.includes(' ') ? softwareName.split(' ').pop() : softwareName;
+        advisories = await queryGitHubAdvisory(keyword, fetchFn);
+        source = 'github_advisory';
+      } catch (e) {
+        errors.push(`GHSA: ${e.message}`);
       }
+    }
 
-      // Format top results with key fields
-      const topResults = advisories.slice(0, 10).map(item => ({
-        id: item.cve_id || item.ghsa_id || 'UNKNOWN',
-        severity: item.severity || 'unknown',
-        summary: this._truncateText(item.summary || item.description || 'No description', 150),
-        published: item.published_at,
-        updated: item.updated_at,
-        references: item.references?.slice(0, 3) || [],
-        cvss: item.cvss?.score || null,
-        cwe: item.cwe?.map(c => c.name) || [],
-      }));
-
-      const severityBreakdown = advisories.reduce((acc, a) => {
-        const sev = a.severity || 'unknown';
-        acc[sev] = (acc[sev] || 0) + 1;
-        return acc;
-      }, {});
-
-      onProgress?.({ type: 'complete', count: advisories.length });
-
+    if (advisories.length === 0 && errors.length > 0) {
       return {
-        status: 'found',
-        software: keyword,
-        totalMatches: advisories.length,
-        severityBreakdown,
-        advisories: topResults,
-        source: 'github_advisory',
+        status: 'degraded',
+        software: softwareName,
+        version: version || 'unknown',
+        message: 'Online intelligence sources unavailable. Fallback to query_local_cve or retry later.',
+        errors,
+        source: 'online_error',
         queryTime: Date.now(),
       };
-    } catch (error) {
-      console.error('[CVE.TOOL] Online fetch failed:', error.message);
-
-      if (error.name === 'TimeoutError' || error.name === 'AbortError') {
-        return {
-          status: 'degraded',
-          software: keyword,
-          message: 'Online query timeout. Try again later or use query_local_cve for offline database.',
-          source: 'online_timeout',
-          originalError: error.message,
-          ...DEGRADATION,
-        };
-      }
-
-      return {
-        status: 'error',
-        software: keyword,
-        message: 'Failed to fetch from online CVE database',
-        source: 'online_error',
-        error: error.message,
-        ...DEGRADATION,
-      };
     }
-  },
 
-  _truncateText(text, maxLength) {
-    if (!text) return '';
-    const cleaned = text.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (cleaned.length <= maxLength) return cleaned;
-    return cleaned.slice(0, maxLength - 3) + '...';
+    const severityBreakdown = advisories.reduce((acc, a) => {
+      const sev = a.severity || 'UNKNOWN';
+      acc[sev] = (acc[sev] || 0) + 1;
+      return acc;
+    }, {});
+
+    const payload = {
+      status: advisories.length > 0 ? 'found' : 'safe',
+      software: softwareName,
+      version: version || 'unknown',
+      ecosystem: ecosystem || 'unspecified',
+      totalMatches: advisories.length,
+      severityBreakdown,
+      advisories,
+      source: source || 'online',
+      dataSourceTag: '[DATA_SOURCE: ONLINE]',
+      queryTime: Date.now(),
+    };
+
+    await writeCache(cacheKey, payload);
+    return payload;
   },
 };

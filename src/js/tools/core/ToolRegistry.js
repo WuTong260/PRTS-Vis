@@ -33,7 +33,6 @@ class ToolRegistry {
     };
 
     this._tools.set(tool.name, registeredTool);
-    console.log(`[TOOL.REGISTRY] Registered tool: ${tool.name}`);
   }
 
   /**
@@ -44,6 +43,38 @@ class ToolRegistry {
     for (const tool of tools) {
       this.register(tool);
     }
+  }
+
+  /**
+   * Convert enabled registered tools into OpenAI-compatible function calling schema.
+   * Single source of truth — eliminates hand-maintained duplicate schemas.
+   * @returns {Array<Object>}
+   */
+  toOpenAITools() {
+    const schemas = [];
+    for (const tool of this._tools.values()) {
+      if (!this.isEnabled(tool.name)) continue;
+      schemas.push({
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description || '',
+          parameters: this._cleanSchemaForOpenAI(tool.inputSchema || { type: 'object', properties: {} }),
+        },
+      });
+    }
+    return schemas;
+  }
+
+  _cleanSchemaForOpenAI(schema) {
+    if (!schema || typeof schema !== 'object') return schema;
+    if (Array.isArray(schema)) return schema.map((item) => this._cleanSchemaForOpenAI(item));
+    const cleaned = {};
+    for (const [key, value] of Object.entries(schema)) {
+      if (key === 'optional') continue; // non-standard JSON Schema key
+      cleaned[key] = this._cleanSchemaForOpenAI(value);
+    }
+    return cleaned;
   }
 
   /**

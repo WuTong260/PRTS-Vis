@@ -99,11 +99,25 @@ export const AskUserQuestionTool = {
     pending[questionId] = pendingQuestion;
     appState.set(pendingKey, pending);
 
-    // Try Electron IPC dialog if available
-    if (_ipcRenderer) {
+    // Try injected askQuestionHandler from execution context (GUI modal or CLI prompt) or legacy IPC
+    const askHandler = options.context?.askQuestionHandler;
+    if (typeof askHandler === 'function') {
+      try {
+        const result = await askHandler({ id: questionId, questions });
+        pendingQuestion.answered = true;
+        pendingQuestion.answers = result?.answers || {};
+        appState.set(pendingKey, pending);
+        return {
+          success: true,
+          question_id: questionId,
+          answers: pendingQuestion.answers,
+        };
+      } catch (e) {
+        console.warn('[ASK_USER_QUESTION] Interactive handler failed:', e.message);
+      }
+    } else if (_ipcRenderer) {
       try {
         const result = await _ipcRenderer.invoke('ASK_USER_QUESTION', { questions });
-        // Mark as answered
         pendingQuestion.answered = true;
         pendingQuestion.answers = result.answers || {};
         appState.set(pendingKey, pending);

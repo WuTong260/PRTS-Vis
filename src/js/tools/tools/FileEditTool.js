@@ -4,9 +4,10 @@
  */
 
 import { TOOL_ACCESS_MODE } from '../core/Tool.js';
-import { validatePathSecurity, expandPath, isDangerousPath } from '../utils/pathSecurity.js';
+import { validatePathSecurityAsync, expandPath, isDangerousPath } from '../utils/pathSecurity.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 export const FileEditTool = {
   name: 'edit',
@@ -31,13 +32,19 @@ export const FileEditTool = {
 
   async call(args, options = {}) {
     const cwd = options.context?.cwd || process.cwd();
-    const filePath = expandPath(args.file_path, cwd);
+    const workspaceRoot = options.context?.workspaceRoot || cwd;
 
     // Security checks
-    const securityCheck = validatePathSecurity(filePath);
+    const securityCheck = await validatePathSecurityAsync(args.file_path, {
+      baseDir: cwd,
+      workspaceRoot,
+      allowOutsideWorkspace: Boolean(options.context?.allowOutsideWorkspace),
+    });
     if (!securityCheck.valid) {
       return { success: false, error: securityCheck.error };
     }
+
+    const filePath = securityCheck.resolvedPath || expandPath(args.file_path, cwd);
 
     if (isDangerousPath(filePath)) {
       return { success: false, error: 'Access denied: cannot edit dangerous path' };
@@ -103,7 +110,7 @@ export const FileEditTool = {
     }
 
     // Atomic write: temp file + rename
-    const tempPath = filePath + '.edit.tmp.' + Date.now();
+    const tempPath = path.join(path.dirname(filePath), `.prts.edit.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
     try {
       await fs.writeFile(tempPath, newContent, 'utf-8');
       await fs.rename(tempPath, filePath);

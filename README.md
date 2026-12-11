@@ -1,184 +1,60 @@
 # PRTS-Vis Tactical Terminal
 
-> 一个工业机能风格的安全审计终端 — Electron 桌面应用，集成 LLM 驱动的漏洞分析与工具执行引擎。
+> 工业机能风格的安全审计终端 — 沙箱化 Electron 桌面应用 + ANSI 战术 CLI，集成多步 LLM 漏洞分析、SCA 依赖成分扫描、高熵秘钥本地脱敏与 SARIF 报告导出。
 
-## 预览
+## v1.4.0 视觉重塑与安全架构升级
 
-PRTS-Vis 源自"明日方舟"中本舰人工智能 PRTS 的设计灵感，是一个专注于网络与计算机安全的 Agent。拥有沉浸式战术终端界面，模拟安全审计工作站的视觉体验。
+### 安全加固（Defense-in-Depth）
+- **Electron 进程沙箱化**：全面切换为 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`、`webSecurity: true`，通过最小白名单 [app/preload.cjs](app/preload.cjs) 暴露 `window.prtsAPI`。
+- **根治 Markdown XSS → RCE**：采用 `marked` + `DOMPurify` 白名单净化，禁止原始 HTML 透传，强制拦截 `javascript:` / `data:` / `file:` 等危险协议。
+- **强制人工安全审批闸门**：GUI 与 CLI 全部经由统一 `ToolExecutor` 执行；高危/写操作自动弹出 **PRTS 内嵌战术授权浮层**（GUI）或 `[y/a/N]` 确认横幅（CLI），并记录本地 JSONL 审计日志（`~/.prts-vis/audit-logs/`）。
+- **工具纵深防线**：
+  - `pathSecurity.js`：符号链接 `realpath` 穿透检测 + Workspace Jail 工作区边界锁定 + `.env` / `.ssh` / `*.pem` / `~/.prts-vis` 拦截；
+  - `WebFetchTool.js`：DNS 解析 + `ipaddr.js` CIDR 非公网 IP 拦截 + `redirect: 'manual'` 逐跳 SSRF 校验；
+  - `BashTool.js`：Fail-closed 只读命令白名单 + 子进程敏感环境变量剥离 + Windows 进程树清理；
+  - `redactor.js`：向云端 LLM 发送前自动对 OpenAI / GitHub / AWS / 阿里云 / JWT / DB URI 等凭证执行本地脱敏；
+  - `cliServer.js`：256-bit 随机本地 Token 鉴权（`~/.prts-vis/cli.token`, `0600`）+ 按连接独立会话隔离。
 
-支持 GUI 桌面应用和 CLI 命令行两种使用方式，可对接 OpenAI / DeepSeek / SiliconFlow 等 LLM 提供商。
+### 专业安全能力与统一内核
+- **统一多步 `AgentEngine`**：合并 GUI 与 CLI 内核，默认支持最多 **25 步**连续工具调用（可在设置中按需调整 `10–60` 步，触达上限时自动给出明确继续提示）、会话隔离、自动上下文压缩、实时中断（`停止` / `Ctrl+C`）。
+- **19 个安全与工程工具**：新增 `scan_dependencies`（解析 `package-lock.json` / `package.json` / `requirements.txt` / `go.mod` / `Cargo.lock` 批量查 OSV.dev）与 `export_audit_report`（导出 Markdown / HTML / SARIF 2.1.0）；升级 `fetch_online_cve`（OSV.dev + GHSA + 24h 本地缓存）、`query_local_cve`（`semver` 精确版本比对）与 `analyze_config_leak`（行号定位 + Shannon 熵值检测 + 强制脱敏）。
+- **本地离线模型支持**：原生内置 **Ollama** 与 **LM Studio** Provider，满足内网敏感代码不出网审计。
+- **自动更新修复**：修复 `electron-updater` 单例解构与 GitHub Releases 更新源配置。
 
-## v1.2.0 更新
+### 克制极简工业风 UI、图标与动效（v1.4.0）
+- **「门缝 Seam」品牌图标体系**：纯平面几何双门块面 + 中轴冷青缝隙（含 16/24px 光学微调），贯穿桌面应用图标、顶栏 Brand Mark 与 2.45 秒精密光圈双层阶梯装甲门开机动画（自动进入，随时按 `Esc` / `Space` / 点击跳过）。
+- **去霓虹化深炭视觉**：90/7/3 深炭灰阶 + 中性发丝线 + 降饱和主强调色，支持 `Rhodes Cyan`（罗德岛深炭）与 `Babel Amber`（巴别塔暖炭）一键切换及 `prefers-reduced-motion`。
+- **中英文语境分离与矢量图标**：界面与中文正文采用现代无衬线排版、等宽仅用于代码/路径/数值遥测；全套 1.5px 内联 SVG 矢量图标替换 Emoji 与 ASCII 窗口控制按钮。
+- **新手直觉引导与低功耗引擎**：两步首屏就绪清单、内置快速上手指南、单文件选择/拖拽本地脱敏审计、内联错误诊断与一键重试；支持 Chromium 后台节流、失焦停帧、右侧监控默认收起与低功耗静态模式。
 
-**17 个安全审计工具现已上线**
-
-| 文件操作 | 系统工具 | 安全工具 | 生产力工具 |
-|---------|---------|---------|-----------|
-| ReadFile / WriteFile / Glob / Grep / FileEdit | Bash / WebFetch / WebSearch | AnalyzeConfigLeak / QueryLocalCVE / FetchOnlineCVE | AskUserQuestion / TodoWrite / TaskCreate / Brief / NotebookEdit |
-
-**CLI 增强**
-- 旋转光标等待动画
-- ESC 键随时中断执行
-- 行缓冲流式输出，避免乱码
-- 精简日志，只显示核心内容
-
-**基础设施**
-- ToolRegistry 工具注册中心
-- ToolOrchestrator 并行/串行调度
-- ToolExecutor 自动重试与降级
-- ReadWriteLock 并发控制
-- appState 状态管理与发布订阅
-
-## 功能
-
-### 通用
-- **LLM 安全审计内核** — 基于 function calling 的 CVE 查询、配置审计、威胁情报抓取
-- **本地 CVE 数据库** — 内置离线漏洞库，支持精确和模糊匹配
-- **多 Provider 配置** — 支持 OpenAI、DeepSeek、SiliconFlow 及自定义 API
-- **GUI / CLI 配置共享** — 配置通过 `~/.prts-vis/config.json` 同步
-- **自动更新** — 支持 GitHub Releases 自动下载
-
-### 桌面应用 (GUI)
-- **拖拽文件分析** — 支持 `.txt`、`.md`、`.json`、`.docx` 等格式
-- **系统监控面板** — 实时 CPU、RAM、系统信息
-- **工业机能风视觉** — Canvas 粒子引擎、线框球体视差、blast door 过渡动画
-
-### 命令行 (CLI)
-- **全局命令** — 任意终端输入 `prts` 启动
-- **交互模式** — `PRTS>` 提示符，多轮对话
-- **单次命令** — `prts "查询 OpenSSH 漏洞"`
-- **旋转光标** — 流式输出时显示等待动画
-- **ESC 中断** — 随时终止正在执行的任务
-
-## 下载安装
-
-前往 [Releases](https://github.com/WuTong260/PRTS-Vis/releases/latest) 页面下载：
-
-| 文件 | 说明 |
-|------|------|
-| `PRTS-Vis-Setup-X.X.X.exe` | NSIS 安装包（推荐） |
-| `PRTS-Vis-X.X.X.exe` | 便携版，无需安装 |
-
-> 支持**自动更新**，新版本发布后会自动提示。
+---
 
 ## 快速开始
 
-### 开发
-
 ```bash
 npm install
-npm run dev          # 启动开发服务器
+npm run dev        # 启动 Vite 开发服务器并拉起 Electron
+npm test           # 运行安全红队 & 功能回归测试（Vitest）
+npm run lint       # 运行 ESLint 静态检查
+npm run build      # 构建前端生产包
+npm run dist       # 打包 Windows NSIS 安装包与便携版
 ```
 
 ### CLI 模式
 
 ```bash
-npm run cli:server   # 启动 CLI 服务器
-npm run cli:client   # 启动 CLI 客户端
+prts                           # 交互模式（自动连接或拉起本地鉴权守护进程）
+prts "扫描当前工作区依赖漏洞"    # 单次命令模式
 ```
 
-或全局安装后直接使用：
-```bash
-prts                 # 交互模式
-prts "查询 Redis 漏洞"  # 单次命令
-```
-
-### 打包
-
-```bash
-npm run dist         # 构建安装包
-```
+---
 
 ## 技术栈
 
 | 层面 | 技术 |
-|------|------|
-| 桌面框架 | Electron |
-| 构建工具 | Vite |
-| 语言 | 原生 JavaScript (ES Modules) |
-| 样式 | 纯 CSS |
-| 打包 | electron-builder |
-| 自动更新 | electron-updater |
-
-## 项目结构
-
-```
-CLOSURE/
-├── bin/
-│   └── prts-cli.js              # CLI 客户端
-├── src/
-│   ├── css/
-│   │   └── style.css            # 全部样式
-│   ├── js/
-│   │   ├── main.js              # 入口（唯一操作 DOM）
-│   │   ├── mainLoop.js          # 中心化 rAF 循环
-│   │   ├── stateMachine.js      # 有限状态机
-│   │   ├── bootSequence.js      # 启动序列编排
-│   │   ├── agentKernel.js       # LLM 系统提示词 & 工具定义
-│   │   ├── llmService.js        # LLM API 流式调用
-│   │   ├── tools.js             # 工具执行入口
-│   │   ├── configManager.js     # Provider 配置管理
-│   │   ├── state/
-│   │   │   └── appState.js      # 状态管理（pub/sub）
-│   │   └── tools/
-│   │       ├── core/            # 核心基础设施
-│   │       │   ├── Tool.js
-│   │       │   ├── ToolRegistry.js
-│   │       │   ├── ToolOrchestrator.js
-│   │       │   ├── ToolExecutor.js
-│   │       │   ├── ReadWriteLock.js
-│   │       │   ├── InputValidator.js
-│   │       │   └── ValidationError.js
-│   │       ├── execution/        # 执行器
-│   │       │   └── ToolExecutor.js
-│   │       ├── formatters/      # 格式化
-│   │       │   └── ResultSummarizer.js
-│   │       ├── tools/           # 17 个工具实现
-│   │       └── utils/           # 工具函数
-│   ├── main/
-│   │   └── cliServer.js         # CLI 服务器（UDS/Named Pipe）
-│   └── context/
-│       └── compactionManager.js # 上下文压缩
-├── index.html
-└── package.json
-```
-
-## 配置
-
-配置存储在 `~/.prts-vis/config.json`：
-
-| 字段 | 说明 |
-|------|------|
-| provider | OpenAI / DeepSeek / SiliconFlow / Custom |
-| url | API 端点 |
-| apiKey | API 密钥 |
-| model | 模型名称 |
-
-CLI 模式支持环境变量覆盖：
-```bash
-PRTS_API_KEY=xxx PRTS_MODEL=gpt-4o prts
-```
-
-## 状态机
-
-```
-IDLE → BOOTING → LOADING → READY → TRANSITIONING → SYSTEM_ONLINE
-```
-
-| 状态 | 表现 |
-|------|------|
-| BOOTING | 逐字打印启动信息 |
-| LOADING | 进度条动画 + 终端日志流 |
-| READY | LOG IN 按钮出现 |
-| TRANSITIONING | 球体环爆发，blast door 打开 |
-| SYSTEM_ONLINE | HUD 激活，粒子背景可见 |
-
-## 示例指令
-
-```
-PRTS> 帮我查一下 Redis 5.0.5 有哪些漏洞
-PRTS> 扫描这份配置文件是否有硬编码凭证
-PRTS> 在线查询 Log4j 最新的漏洞情报
-PRTS> 给我说一个最新的 AI 资讯
-PRTS> 列出抖音热搜有哪些
-```
+|---|---|
+| 桌面框架 | Electron 41（Sandboxed + ContextIsolation + safeStorage） |
+| 前端构建 | Vite 8 + 原生 ES Modules + 模块化 CSS |
+| 安全与分析 | DOMPurify、marked、ipaddr.js、semver、mammoth、OSV.dev / GHSA |
+| 测试与质量 | Vitest、ESLint、GitHub Actions CI/CD |
+| 打包与更新 | electron-builder + electron-updater (GitHub Releases) |
