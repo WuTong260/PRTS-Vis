@@ -64,7 +64,8 @@
     "publish": {
       "provider": "github",
       "owner": "WuTong260",
-      "repo": "PRTS-Vis"
+      "repo": "PRTS-Vis",
+      "releaseType": "release"
     }
   },
   "devDependencies": {
